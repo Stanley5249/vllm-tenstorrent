@@ -15,8 +15,9 @@ from vllm import LLM, SamplingParams
 from vllm.sampling_params import StructuredOutputsParams
 from vllm.v1.core.sched.output import SchedulerOutput
 
+from vllm_tenstorrent.model import Batch, StepOutput
 from vllm_tenstorrent.runner import Runner
-from vllm_tenstorrent.testing import device_sample, reference_logits
+from vllm_tenstorrent.testing import FakeModel, device_sample, reference_logits
 
 os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 
@@ -85,6 +86,25 @@ def test_greedy_matches_reference_with_chunks_and_concurrency(llm: LLM) -> None:
     # 150-token prompts in 64-token steps: chunked prefill next to decodes.
     batch = prompts(6, 150)
     assert generate(llm, batch, GREEDY) == [greedy_reference(p, 12) for p in batch]
+
+
+def test_prefill_chunks_start_on_the_block_grid(
+    llm: LLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    starts: list[int] = []
+    execute = FakeModel.execute
+
+    def spy(self: FakeModel, batch: Batch) -> StepOutput:
+        multi = batch.ends - batch.starts > 1
+        starts.extend(batch.starts[multi].tolist())
+        return execute(self, batch)
+
+    monkeypatch.setattr(FakeModel, "execute", spy)
+    # Four 150-token prompts in 64-token steps next to decodes: the budget
+    # left for a chunk is rarely a multiple of the 16-token block.
+    generate(llm, prompts(4, 150), GREEDY)
+    assert len(starts) > 4
+    assert all(s % 16 == 0 for s in starts)
 
 
 def test_prefix_hits_read_the_shared_blocks(llm: LLM) -> None:

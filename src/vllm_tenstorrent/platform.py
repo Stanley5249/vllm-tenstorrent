@@ -77,6 +77,13 @@ class TTPlatform(Platform):
             parallel.worker_cls = "vllm_tenstorrent.worker.TTWorker"
         parallel.distributed_executor_backend = "uni"
 
+        scheduler = vllm_config.scheduler_config
+        if scheduler.scheduler_cls is None:
+            name = "GridScheduler"
+            if scheduler.async_scheduling is not False:
+                name = "AsyncGridScheduler"
+            scheduler.scheduler_cls = f"vllm_tenstorrent.scheduler.{name}"
+
         compilation = vllm_config.compilation_config
         compilation.mode = CompilationMode.NONE
         compilation.cudagraph_mode = CUDAGraphMode.NONE
