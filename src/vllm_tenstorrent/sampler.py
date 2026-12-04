@@ -1,0 +1,158 @@
+"""Host sampling of the rows a model returns logits for.
+
+Upstream's samplers are Triton (GPU) or C++ ops of the CPU build, neither of
+which an `empty` vLLM build has, so this module implements the sampling
+parameters in torch on the host. Rows arrive one per request, and a step holds
+at most `max_num_seqs` of them, so the per-row loops are cheap next to the
+vocabulary-wide tensor ops.
+"""
+
+from dataclasses import dataclass, field
+
+import numpy as np
+import numpy.typing as npt
+import torch
+from vllm.sampling_params import SamplingParams
+from vllm.v1.outputs import LogprobsLists
+from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
+
+_EPS = 1e-5
+
+
+@dataclass
+class RowParams:
+    """A request's sampling parameters, normalized once when it is added."""
+
+    params: SamplingParams
+    prompt_len: int
+    generator: torch.Generator | None
+    stop_ids: list[int] = field(default_factory=list)
+
+    @property
+    def greedy(self) -> bool:
+        return self.params.temperature < _EPS
+
+    @property
+    def num_logprobs(self) -> int:
+        n = self.params.logprobs
+        return -1 if n is None else (n if n >= 0 else -1)
+
+
+def row_params(params: SamplingParams, prompt_len: int) -> RowParams:
+    generator = None
+    if params.seed is not None:
+        generator = torch.Generator().manual_seed(params.seed)
+    stop_ids = sorted(params.all_stop_token_ids) if params.min_tokens else []
+    return RowParams(params, prompt_len, generator, stop_ids)
+
+
+def needs_host(row: RowParams, max_device_top_k: int) -> bool:
+    """Whether every token of the request must be sampled on the host."""
+    p = row.params
+    top_k_ok = 0 < p.top_k <= max_device_top_k or row.greedy
+    return (
+        max_device_top_k == 0
+        or not top_k_ok
+        or p.logprobs is not None
+        or p.min_p > _EPS
+        or p.presence_penalty != 0
+        or p.frequency_penalty != 0
+        or p.repetition_penalty != 1
+        or bool(p.logit_bias)
+        or bool(p.allowed_token_ids)
+        or bool(row.stop_ids)
+        or p.structured_outputs is not None
+    )
+
+
+def sample(
+    logits: torch.Tensor,
+    rows: list[RowParams],
+    histories: list[torch.Tensor],
+    bitmasks: list[npt.NDArray[np.int32] | None],
+) -> tuple[torch.Tensor, LogprobsLists | None]:
+    """Sample one token per row.
+
+    logits: float32 [n, vocab], modified in place. histories: each row's
+    tokens so far, prompt first. bitmasks: each row's packed grammar bitmask
+    (int32 words, bit i allows token i) or None.
+
+    Returns the tokens int32 [n] and, when any row asks for logprobs, raw
+    logprobs of the sampled token followed by the top ones, for every row.
+    """
+    raw = logits.clone() if any(r.num_logprobs >= 0 for r in rows) else None
+    vocab = logits.shape[1]
+    for i, (row, history, mask) in enumerate(
+        zip(rows, histories, bitmasks, strict=True)
+    ):
+        _process(logits[i], row, history, mask, vocab)
+    tokens = torch.empty(len(rows), dtype=torch.int64)
+    for i, row in enumerate(rows):
+        x = logits[i]
+        if row.greedy:
+            tokens[i] = x.argmax()
+            continue
+        x /= row.params.temperature
+        if row.params.min_p > _EPS:
+            probs = x.softmax(-1)
+            x.masked_fill_(probs < row.params.min_p * probs.max(), -torch.inf)
+        k = torch.tensor([row.params.top_k]) if row.params.top_k > 0 else None
+        p = torch.tensor([row.params.top_p]) if row.params.top_p < 1 else None
+        x = apply_top_k_top_p_pytorch(x[None], k, p)[0]
+        # Exponential race: argmax(p / q) with q ~ Exp(1) draws from p.
+        q = torch.empty_like(x).exponential_(generator=row.generator)
+        tokens[i] = (x.softmax(-1) / q).argmax()
+    logprobs = None if raw is None else _logprobs(raw, tokens, rows)
+    return tokens.to(torch.int32), logprobs
+
+
+def _process(
+    x: torch.Tensor,
+    row: RowParams,
+    history: torch.Tensor,
+    mask: npt.NDArray[np.int32] | None,
+    vocab: int,
+) -> None:
+    p = row.params
+    output = history[row.prompt_len :].long()
+    if p.allowed_token_ids:
+        allowed = torch.full_like(x, -torch.inf)
+        ids = torch.tensor(p.allowed_token_ids)
+        allowed[ids] = x[ids]
+        x.copy_(allowed)
+    if p.logit_bias:
+        for token, bias in p.logit_bias.items():
+            x[token] += bias
+    if row.stop_ids and output.numel() < p.min_tokens:
+        x[torch.tensor(row.stop_ids)] = -torch.inf
+    if p.repetition_penalty != 1:
+        seen = torch.zeros(vocab, dtype=torch.bool)
+        seen[history.long()] = True
+        r = p.repetition_penalty
+        x[seen] = torch.where(x[seen] > 0, x[seen] / r, x[seen] * r)
+    if p.frequency_penalty != 0 or p.presence_penalty != 0:
+        counts = torch.bincount(output, minlength=vocab)[:vocab].to(x.dtype)
+        x -= p.frequency_penalty * counts + p.presence_penalty * (counts > 0)
+    if mask is not None:
+        words = torch.from_numpy(mask.astype(np.int64))
+        ids = torch.arange(vocab)
+        allowed = ((words[ids // 32] >> (ids % 32)) & 1).bool()
+        x.masked_fill_(~allowed, -torch.inf)
+
+
+def _logprobs(
+    raw: torch.Tensor, tokens: torch.Tensor, rows: list[RowParams]
+) -> LogprobsLists:
+    k = max(r.num_logprobs for r in rows)
+    lp = raw.log_softmax(-1)
+    chosen = lp.gather(1, tokens[:, None])
+    ranks = (lp > chosen).sum(-1) + 1
+    top = lp.topk(k, dim=-1) if k > 0 else None
+    ids = tokens[:, None]
+    values = chosen
+    if top is not None:
+        ids = torch.cat([ids, top.indices], 1)
+        values = torch.cat([values, top.values], 1)
+    return LogprobsLists(
+        ids.to(torch.int32).numpy(), values.numpy(), ranks.to(torch.int32).numpy()
+    )

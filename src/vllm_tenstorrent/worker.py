@@ -1,0 +1,123 @@
+"""The worker: owns the mesh and the model, and hands steps to the runner."""
+
+from typing import Any, override
+
+import torch
+from vllm.config import VllmConfig
+from vllm.logger import init_logger
+from vllm.tasks import SupportedTask
+from vllm.utils.torch_utils import set_random_seed
+from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
+from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
+from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
+
+from vllm_tenstorrent import device
+from vllm_tenstorrent.model import MeshSpec, Model, resolve_model_class
+from vllm_tenstorrent.runner import Runner
+
+logger = init_logger(__name__)
+
+
+class TTWorker(WorkerBase):
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        local_rank: int,
+        rank: int,
+        distributed_init_method: str,
+        is_driver_worker: bool = False,
+        **_: object,
+    ) -> None:
+        super().__init__(
+            vllm_config, local_rank, rank, distributed_init_method, is_driver_worker
+        )
+        self.model_cls = resolve_model_class(vllm_config)
+        self.mesh_spec: MeshSpec | None = None
+        self.mesh: Any = None
+        self.model: Model | None = None
+        self.runner: Runner | None = None
+
+    @override
+    def init_device(self) -> None:
+        self.device = torch.device("cpu")
+        set_random_seed(self.model_config.seed)
+        self.mesh_spec = self.model_cls.mesh_spec(self.vllm_config)
+        if self.mesh_spec is not None:
+            logger.info("Opening a %s mesh", self.mesh_spec.shape)
+            self.mesh = device.open_mesh(self.mesh_spec)
+
+    @override
+    def load_model(self, *, load_dummy_weights: bool = False) -> None:
+        if load_dummy_weights:
+            raise ValueError("dummy weights are not supported")
+        self.model = self.model_cls.load(self.vllm_config, self.mesh)
+        self.runner = Runner(self.vllm_config, self.model)
+
+    def _model(self) -> Model:
+        if self.model is None:
+            raise RuntimeError("the model is not loaded")
+        return self.model
+
+    def _runner(self) -> Runner:
+        if self.runner is None:
+            raise RuntimeError("the model is not loaded")
+        return self.runner
+
+    @override
+    def get_model(self) -> Any:
+        return self._model()
+
+    def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
+        return ("generate",)
+
+    @override
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
+        return self._model().kv_cache_layer_configs()
+
+    @override
+    def get_supported_kv_cache_layouts(self) -> list[str]:
+        # Models lay out their own device buffers and read only which layers
+        # share a buffer from the plan. Layer-major, block-compact LBHNC lets
+        # vLLM alias groups whose layers differ in heads and head size.
+        return ["LBHNC"]
+
+    def determine_available_memory(self) -> int:
+        return self._model().kv_cache_memory()
+
+    def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
+        self._model().init_kv_cache(kv_cache_config)
+
+    @override
+    def compile_or_warm_up_model(self) -> CompilationTimes:
+        self._model().warmup()
+        set_random_seed(self.model_config.seed)
+        return CompilationTimes(language_model=0.0, encoder=0.0)
+
+    @override
+    def execute_model(
+        self, scheduler_output: SchedulerOutput
+    ) -> ModelRunnerOutput | None:
+        return self._runner().execute(scheduler_output)
+
+    @override
+    def sample_tokens(
+        self, grammar_output: GrammarOutput | None
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
+        return self._runner().sample(grammar_output)
+
+    def update_max_model_len(self, max_model_len: int) -> None:
+        self.model_config.max_model_len = max_model_len
+
+    @override
+    def check_health(self) -> None:
+        return
+
+    @override
+    def shutdown(self) -> None:
+        if self.model is not None:
+            self.model.close()
+            self.model = None
+        if self.mesh is not None and self.mesh_spec is not None:
+            device.close_mesh(self.mesh, self.mesh_spec)
+            self.mesh = None
