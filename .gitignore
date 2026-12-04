@@ -1,0 +1,10 @@
+# Environments and caches
+.env
+.pixi/
+__pycache__/
+.ruff_cache/
+.pytest_cache/
+
+# Run outputs and logs
+artifacts/
+logs/

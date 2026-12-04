@@ -1,0 +1,101 @@
+[project]
+name = "vllm-tenstorrent"
+version = "0.1.0"
+description = "A vLLM platform for Tenstorrent devices on Model Runner V2"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-APACHE", "LICENSE-MIT"]
+# Unpinned: the workspace below, and every consumer, picks the builds. vLLM must
+# be an `empty` target build of a revision with Model Runner V2 and the Rust
+# frontend; torch the CPU build; ttnn a wheel of the matching tt-metal.
+dependencies = ["numpy", "torch", "ttnn", "vllm"]
+
+# vLLM picks this platform when the plugin is the only one that activates.
+[project.entry-points."vllm.platform_plugins"]
+tenstorrent = "vllm_tenstorrent:platform_plugin"
+
+[build-system]
+requires = ["uv_build>=0.9.0,<0.10"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = ["pyrefly", "pytest"]
+
+[tool.pixi.workspace]
+channels = ["conda-forge"]
+requires-pixi = ">=0.81"
+# The ttnn wheel needs glibc 2.34.
+platforms = [{ platform = "linux-64", glibc = "2.34" }]
+
+# The native libraries the ttnn wheel loads, from the same fork release.
+[tool.pixi.dependencies]
+python = "3.12.*"
+tt-metal = { url = "https://github.com/Stanley5249/tt-metal/releases/download/v0.82.0-conda.1/tt-metal-0.82.0%2Bconda.1-0.conda", sha256 = "c0b086d9e0739ad0bffc8583b595e012053142425178dfc816451924b31549dd" }
+
+[tool.pixi.activation.env]
+LD_LIBRARY_PATH = "$CONDA_PREFIX/lib"
+TT_METAL_LOGS_PATH = "${TT_METAL_LOGS_PATH:-$PIXI_PROJECT_ROOT/logs/tt-metal}"
+TT_METAL_RUNTIME_ROOT = "$CONDA_PREFIX/lib/python3.12/site-packages/ttnn/"
+TT_METAL_HOME = "$CONDA_PREFIX/lib/python3.12/site-packages/ttnn"
+# vLLM's source build reads both: requirements/common.txt instead of the CUDA
+# list, and a hard error instead of a wheel without the Rust frontend.
+VLLM_TARGET_DEVICE = "empty"
+VLLM_REQUIRE_RUST_FRONTEND = "1"
+
+[tool.pixi.pypi-dependencies]
+vllm-tenstorrent = { path = ".", editable = true }
+# The CPU build: PyPI's Linux torch is the CUDA build. vLLM's main branch
+# builds against 2.14.
+torch = { url = "https://download.pytorch.org/whl/cpu/torch-2.14.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl" }
+# vLLM's model registry imports upstream's Gemma 4 module, which needs it.
+torchvision = { url = "https://download.pytorch.org/whl/cpu/torchvision-0.29.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl" }
+ttnn = { url = "https://github.com/Stanley5249/tt-metal/releases/download/v0.82.0-conda.1/ttnn-0.82.0%2Bconda.1-cp312-cp312-linux_x86_64.whl" }
+# Upstream main with Model Runner V2 and the Rust frontend, built from source
+# (about 4 minutes, needs cargo); see docs/design.md#building-vllm.
+vllm = { git = "https://github.com/vllm-project/vllm.git", rev = "d865a269aa219b5cdebd9a6388711e90cc603e07" }
+
+[tool.pixi.pypi-options.dependency-overrides]
+# vLLM asks for >=4.13, which needs numpy 2; ttnn needs numpy<2.
+opencv-python-headless = "==4.11.*"
+
+[tool.pixi.feature.dev.pypi-dependencies]
+pyrefly = "*"
+pytest = "*"
+
+[tool.pixi.environments]
+default = { features = ["dev"] }
+
+[tool.pyrefly]
+preset = "strict"
+project-includes = ["src", "tests", "scripts"]
+replace-imports-with-any = ["ttnn", "ttnn.*"]
+
+[tool.pytest.ini_options]
+addopts = "-m 'not device'"
+markers = ["device: needs a Tenstorrent device (run with `pytest -m device`)"]
+testpaths = ["tests"]
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+  "ANN401", # ttnn has no type stubs, so meshes are Any
+  "COM812", # conflicts with the formatter
+  "CPY001", # no per-file copyright headers
+  "D1", # undocumented items
+  "FBT", # vLLM's worker API takes positional booleans
+  "PLC0415", # lazy imports keep ttnn out of host-only paths
+  "TRY003", # messages stay at the raise site
+  "EM101", # same
+  "EM102", # same
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"scripts/**" = ["D", "T201", "INP001", "S311"]
+"tests/**" = ["D", "INP001", "S101", "PLR2004", "SLF001"]
+
+[tool.ruff.format]
+line-ending = "lf"
