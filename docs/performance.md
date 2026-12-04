@@ -13,9 +13,11 @@ The new backend matches the old one within run-to-run noise. Mean of three runs 
 | 4 users, 128 in | 361 ms | 359 ms | 14.1 ms | 14.2 ms | 44.5 ms | 29.1 ms |
 | 8 users, 128 in | 518 ms | 520 ms | 18.9 ms | 18.9 ms | 60.5 ms | 39.3 ms |
 | 16 users, 128 in | 1284 ms | 1291 ms | 28.7 ms | 28.7 ms | 92.8 ms | 60.4 ms |
-| 16 users, 1024 in, sampled | 3687 ms | 3731 ms | 49.4 ms | 48.1 ms | 421 ms | 381 ms |
+| 16 users, 1024 in, sampled | 3687 ms | 3702 ms | 49.4 ms | 47.2 ms | 421 ms | 380 ms |
 
 `scripts/bench_agentic.py` runs multi-turn conversations of about 8K prompt tokens on a shared system prompt, the workload this backend is tuned for. With one client the new backend's TTFT is 0.634 s against 0.646 s, and TPOT is 10.9 ms on both. With four clients, three runs on each backend gave a mean TTFT of 1.10 s against 1.14 s, but runs on one server ranged by 44% (new) and 57% (old), so these runs do not resolve a difference at four clients.
+
+The sampled row is from tt-models 830d604. The first run of that point had a broken decode warmup in the Gemma 4 adapter, which made multi-row device sampling draw wrong tokens; the tt-models record has the details.
 
 ## The TTFT regression and its fix
 
