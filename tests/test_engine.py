@@ -1,0 +1,183 @@
+"""The runner under vLLM's real engine and scheduler, with the host-only FakeModel.
+
+FakeModel's logits are a function of the tokens it reads back through the page
+tables, so every expected output below is computed from `reference_logits`
+alone: batching, chunking, prefix hits, preemption and async scheduling must not
+change a token.
+"""
+
+import os
+from pathlib import Path
+
+import pytest
+import torch
+from vllm import LLM, SamplingParams
+from vllm.sampling_params import StructuredOutputsParams
+from vllm.v1.core.sched.output import SchedulerOutput
+
+from vllm_tenstorrent.runner import Runner
+from vllm_tenstorrent.testing import device_sample, reference_logits
+
+os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+
+HUB = Path.home() / ".cache/huggingface/hub"
+# Any cached checkpoint with a tokenizer works; FakeModel reads no weights.
+CHECKPOINT = next(
+    iter(
+        HUB.glob("models--google--gemma-4-26B-A4B-it-qat-q4_0-unquantized/snapshots/*")
+    ),
+    None,
+)
+pytestmark = pytest.mark.skipif(CHECKPOINT is None, reason="no Gemma 4 tokenizer")
+VOCAB = 262144
+
+
+def make_llm(**kwargs: object) -> LLM:
+    extra = {"model": "vllm_tenstorrent.testing:FakeModel"}
+    extra.update(kwargs.pop("fake", {}))  # type: ignore[arg-type]
+    args: dict[str, object] = {
+        "max_model_len": 1024,
+        "block_size": 16,
+        "max_num_seqs": 4,
+        "max_num_batched_tokens": 64,
+        "enable_prefix_caching": True,
+        "language_model_only": True,
+        "additional_config": {"tenstorrent": extra},
+    }
+    args.update(kwargs)
+    return LLM(str(CHECKPOINT), **args)  # type: ignore[arg-type]
+
+
+@pytest.fixture(scope="module")
+def llm() -> LLM:
+    return make_llm()
+
+
+def greedy_reference(prompt: list[int], n: int) -> list[int]:
+    seq = list(prompt)
+    for _ in range(n):
+        seq.append(int(reference_logits(seq, VOCAB).argmax()))
+    return seq[len(prompt) :]
+
+
+def prompts(count: int, length: int, shared: int = 0) -> list[list[int]]:
+    g = torch.Generator().manual_seed(count * 1000 + length)
+    head = torch.randint(10, 1000, (shared,), generator=g).tolist()
+    return [
+        head + torch.randint(10, 1000, (length - shared,), generator=g).tolist()
+        for _ in range(count)
+    ]
+
+
+def generate(
+    llm: LLM, batch: list[list[int]], params: SamplingParams
+) -> list[list[int]]:
+    outs = llm.generate(
+        [{"prompt_token_ids": p} for p in batch], params, use_tqdm=False
+    )
+    return [list(o.outputs[0].token_ids) for o in outs]
+
+
+GREEDY = SamplingParams(max_tokens=12, temperature=0, ignore_eos=True)
+
+
+def test_greedy_matches_reference_with_chunks_and_concurrency(llm: LLM) -> None:
+    # 150-token prompts in 64-token steps: chunked prefill next to decodes.
+    batch = prompts(6, 150)
+    assert generate(llm, batch, GREEDY) == [greedy_reference(p, 12) for p in batch]
+
+
+def test_prefix_hits_read_the_shared_blocks(llm: LLM) -> None:
+    batch = prompts(4, 120, shared=96)
+    first = generate(llm, batch[:1], GREEDY)
+    rest = generate(llm, batch, GREEDY)
+    assert first[0] == rest[0]
+    assert rest == [greedy_reference(p, 12) for p in batch]
+
+
+def test_seeded_device_sampling_is_batch_invariant(llm: LLM) -> None:
+    batch = prompts(4, 40)
+    params = SamplingParams(
+        max_tokens=10, temperature=0.8, top_k=20, seed=7, ignore_eos=True
+    )
+    alone = [generate(llm, [p], params)[0] for p in batch]
+    assert generate(llm, batch, params) == alone
+    # Device rows: the reference sampler with the seed, position by position.
+    # The first token comes from the host sampler after prefill.
+    for p, out in zip(batch, alone, strict=True):
+        seq = [*p, out[0]]
+        for token in out[1:]:
+            logits = reference_logits(seq, VOCAB)
+            assert token == device_sample(logits, 0.8, 20, 7, len(seq))
+            seq.append(token)
+
+
+def test_logprobs_come_from_the_host_sampler(llm: LLM) -> None:
+    (p,) = prompts(1, 30)
+    params = SamplingParams(max_tokens=5, temperature=0, logprobs=3, ignore_eos=True)
+    out = llm.generate([{"prompt_token_ids": p}], params, use_tqdm=False)[0].outputs[0]
+    assert list(out.token_ids) == greedy_reference(p, 5)
+    assert out.logprobs is not None
+    seq = list(p)
+    for token, entry in zip(out.token_ids, out.logprobs, strict=True):
+        expected = reference_logits(seq, VOCAB).log_softmax(-1)
+        assert entry is not None
+        assert entry[token].logprob == pytest.approx(float(expected[token]), abs=1e-4)
+        assert entry[token].rank == 1
+        seq.append(token)
+
+
+def test_host_and_device_rows_share_steps(llm: LLM) -> None:
+    batch = prompts(3, 50)
+    penalized = SamplingParams(
+        max_tokens=12, temperature=0, repetition_penalty=1.3, ignore_eos=True
+    )
+    outs = llm.generate(
+        [{"prompt_token_ids": p} for p in batch],
+        [GREEDY, penalized, GREEDY],
+        use_tqdm=False,
+    )
+    tokens = [list(o.outputs[0].token_ids) for o in outs]
+    assert tokens[0] == greedy_reference(batch[0], 12)
+    assert tokens[2] == greedy_reference(batch[2], 12)
+    seq = list(batch[1])
+    for token in tokens[1]:
+        logits = reference_logits(seq, VOCAB)
+        seen = torch.tensor(sorted(set(seq)))
+        logits[seen] = torch.where(
+            logits[seen] > 0, logits[seen] / 1.3, logits[seen] * 1.3
+        )
+        assert token == int(logits.argmax())
+        seq.append(token)
+
+
+def test_structured_output_is_enforced(llm: LLM) -> None:
+    params = SamplingParams(
+        max_tokens=20,
+        temperature=0,
+        structured_outputs=StructuredOutputsParams(choice=["yes", "no"]),
+        # The grammar ends on Gemma's <end_of_turn>, which LLM does not stop on.
+        stop_token_ids=[106],
+    )
+    out = llm.generate(["Answer:"], params, use_tqdm=False)[0].outputs[0]
+    assert out.text in {"yes", "no"}
+
+
+def test_preemption_resumes_with_the_same_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    preempted: set[str] = set()
+    update = Runner.update
+
+    def spy(self: Runner, out: SchedulerOutput) -> None:
+        preempted.update(out.preempted_req_ids or ())
+        update(self, out)
+
+    monkeypatch.setattr(Runner, "update", spy)
+    # 8 blocks of 16 tokens (one is the null block) for four requests that need
+    # 5 blocks each: they cannot all run at once.
+    small = make_llm(fake={"fake_kv_bytes": 8 * 2 * 16 * 64 * 2 * 2}, max_model_len=96)
+    batch = prompts(4, 40)
+    params = SamplingParams(max_tokens=40, temperature=0, ignore_eos=True)
+    assert generate(small, batch, params) == [greedy_reference(p, 40) for p in batch]
+    assert preempted
