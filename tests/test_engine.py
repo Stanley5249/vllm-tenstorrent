@@ -102,11 +102,10 @@ def test_seeded_device_sampling_is_batch_invariant(llm: LLM) -> None:
     )
     alone = [generate(llm, [p], params)[0] for p in batch]
     assert generate(llm, batch, params) == alone
-    # Device rows: the reference sampler with the seed, position by position.
-    # The first token of every request comes from the host sampler.
+    # Every token, the first one too, is FakeModel's device draw.
     for p, out in zip(batch, alone, strict=True):
-        seq = [*p, out[0]]
-        for token in out[1:]:
+        seq = list(p)
+        for token in out:
             logits = reference_logits(seq, VOCAB)
             assert token == device_sample(logits, 0.8, 20, 7, len(seq))
             seq.append(token)

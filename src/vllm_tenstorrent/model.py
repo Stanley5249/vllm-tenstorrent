@@ -54,11 +54,12 @@ class Batch:
     `slots[i]`, whose earlier positions are already in the KV cache.
     `tokens[i]` holds the request's tokens from position 0 to `ends[i]`.
 
-    `pending[i]` marks a row whose input token, at `starts[i]`, is the token the
-    model sampled on the device for the same slot in its previous step and the
-    host has not read yet; `tokens[i][starts[i]]` is then meaningless. A model
-    must resolve it, for example by replaying a decode step whose inputs it
-    left on the device. Every other token is valid on the host.
+    `pending[i]` is set for a row whose input token, at `starts[i]`, was
+    sampled on the device by an earlier step and not read by the host yet;
+    `tokens[i][starts[i]]` is then meaningless. The model may take that token
+    from its own device state, for example by replaying a decode step whose
+    inputs that step left on the device, or call `pending[i]()`, which waits
+    for the earlier step and returns the token. Every other token is valid.
 
     Rows with `sample[i]` produce a token: their last position is the end of
     the request's known tokens. `host_logits[i]` asks for the logits of such a
@@ -68,16 +69,15 @@ class Batch:
 
     The arrays and tensors are the runner's and valid only during `execute`.
     A slot is free again once its request finishes or is preempted, and a new
-    request may take it in the next step; a model keeps no per-slot state
-    beyond what it needs to resolve pending tokens.
+    request may take it in the next step.
     """
 
     slots: npt.NDArray[np.int32]  # int32 [rows]
     starts: npt.NDArray[np.int32]  # int32 [rows]
     ends: npt.NDArray[np.int32]  # int32 [rows]
     tokens: list[torch.Tensor]  # int32 [ends[i]] per row, host
-    pending: npt.NDArray[np.bool_]  # bool [rows]
-    page_tables: list[torch.Tensor]  # per KV-cache group, int32 [rows, width]
+    pending: list[Callable[[], int] | None]  # [rows]
+    page_tables: torch.Tensor  # int32 [groups, rows, width], 0-padded
     sample: npt.NDArray[np.bool_]  # bool [rows]
     host_logits: npt.NDArray[np.bool_]  # bool [rows]
     device_sampling: DeviceSampling | None

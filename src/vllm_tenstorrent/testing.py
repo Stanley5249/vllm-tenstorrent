@@ -6,7 +6,10 @@ back. So any wrong page table, prefix-cache block, chunk boundary or pending
 token changes the output, and `reference_logits` gives the expected logits of
 any token sequence. Rows that may sample on the device are sampled here with a
 seed and position hash, as a device sampler would, and their tokens are
-returned one call late through `device_tokens`.
+returned one call late through `device_tokens`. A pending token is taken from
+the model's own copy, as a device would. Every other step also checks it
+against the runner's reader, so both an early read inside a step and the
+engine's later read are covered.
 """
 
 import hashlib
@@ -59,6 +62,7 @@ class FakeModel:
         self.vocab = vllm_config.model_config.get_vocab_size()
         self.kv: npt.NDArray[np.int64] | None = None
         self.last: dict[int, int] = {}  # slot -> last device-sampled token
+        self.steps = 0
 
     @classmethod
     def mesh_spec(cls, vllm_config: VllmConfig) -> MeshSpec | None:
@@ -100,22 +104,9 @@ class FakeModel:
         logits: list[torch.Tensor] = []
         tokens = torch.full((batch.num_rows,), -1, dtype=torch.int32)
         for i in range(batch.num_rows):
-            slot, start, end = (
-                int(batch.slots[i]),
-                int(batch.starts[i]),
-                int(batch.ends[i]),
-            )
+            slot, end = int(batch.slots[i]), int(batch.ends[i])
             table = table_of[i]
-            for p in range(start, end):
-                token = int(batch.tokens[i][p])
-                if p == start and batch.pending[i]:
-                    token = self.last[slot]
-                block = int(table[p // bs])
-                if block == 0:
-                    raise AssertionError(
-                        f"slot {slot} writes position {p} to the null block"
-                    )
-                kv[block, p % bs] = token
+            self._store(kv, batch, i, table)
             if not batch.sample[i]:
                 continue
             blocks = table[: -(-end // bs)].numpy()
@@ -133,6 +124,7 @@ class FakeModel:
             )
             tokens[i] = token
             self.last[slot] = token
+        self.steps += 1
         device_tokens = None
         if len(logit_rows) < int(batch.sample.sum()):
             device_tokens = tokens.clone
@@ -141,6 +133,26 @@ class FakeModel:
             logits=torch.stack(logits) if logits else None,
             device_tokens=device_tokens,
         )
+
+    def _store(
+        self, kv: npt.NDArray[np.int64], batch: Batch, i: int, table: torch.Tensor
+    ) -> None:
+        """Write row i's tokens to the KV cache through its page table."""
+        slot, start, end = int(batch.slots[i]), int(batch.starts[i]), int(batch.ends[i])
+        bs = self.block_size
+        for p in range(start, end):
+            token = int(batch.tokens[i][p])
+            read = batch.pending[i]
+            if p == start and read is not None:
+                token = self.last[slot]
+                if self.steps % 2 and read() != token:
+                    raise AssertionError(f"slot {slot} reads a stale token")
+            block = int(table[p // bs])
+            if block == 0:
+                raise AssertionError(
+                    f"slot {slot} writes position {p} to the null block"
+                )
+            kv[block, p % bs] = token
 
     def close(self) -> None:
         self.kv = None
