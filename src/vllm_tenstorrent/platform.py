@@ -89,6 +89,12 @@ class TTPlatform(Platform):
         model = vllm_config.model_config
         if model is not None and model.runner_type != "generate":
             raise ValueError("only generative models are supported")
+        if model is not None and model.logprobs_mode != "raw_logprobs":
+            raise ValueError("only raw_logprobs is supported")
+        # Batch.pending marks one unread token per request: at most one step
+        # may be in flight behind the one being scheduled.
+        if vllm_config.scheduler_config.async_scheduling_depth != 2:  # noqa: PLR2004
+            raise ValueError("async_scheduling_depth must be 2")
 
     @classmethod
     @override
@@ -106,3 +112,7 @@ class TTPlatform(Platform):
             raise ValueError("prompt_logprobs is not supported")
         if params.bad_words:
             raise ValueError("bad_words is not supported")
+        if params.logprob_token_ids is not None:
+            raise ValueError("logprob_token_ids is not supported")
+        if params.logprobs is not None and params.logprobs < 0:
+            raise ValueError("logprobs of the whole vocabulary are not supported")

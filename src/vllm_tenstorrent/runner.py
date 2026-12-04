@@ -38,6 +38,7 @@ logger = init_logger(__name__)
 class Request:
     """A request's state for its lifetime in the runner."""
 
+    req_id: str
     slot: int
     tokens: torch.Tensor  # int32 [max_model_len]; the first num_tokens are known
     num_tokens: int
@@ -45,7 +46,6 @@ class Request:
     block_ids: list[list[int]]  # per KV-cache group
     sampling: sampler.RowParams
     host_sampled: bool  # every token comes from the host sampler
-    device_seed: int
     # Position of a device-sampled token the host has not read, or -1.
     pending: int = -1
 
@@ -67,13 +67,13 @@ class AsyncOutput(AsyncModelRunnerOutput):
         runner: "Runner",
         step: _Step,
         tokens: list[list[int]],
-        device_rows: list[tuple[int, int]],
+        device_rows: list[tuple[int, Request, int]],
         logprobs: LogprobsLists | None,
     ) -> None:
         self.runner = runner
         self.req_ids = step.req_ids
         self.tokens = tokens
-        self.device_rows = device_rows  # (row, position of its token)
+        self.device_rows = device_rows  # (row, request, position of its token)
         self.device_tokens = step.output.device_tokens
         self.logprobs = logprobs
         self._output: ModelRunnerOutput | None = None
@@ -82,10 +82,10 @@ class AsyncOutput(AsyncModelRunnerOutput):
         if self._output is None:
             if self.device_rows and self.device_tokens is not None:
                 values = self.device_tokens()
-                for row, pos in self.device_rows:
+                for row, req, pos in self.device_rows:
                     token = int(values[row])
                     self.tokens[row] = [token]
-                    self.runner.commit(self.req_ids[row], pos, token)
+                    self.runner.commit(req, pos, token)
             self._output = ModelRunnerOutput(
                 req_ids=self.req_ids,
                 sampled_token_ids=self.tokens,
@@ -105,6 +105,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
 class Runner:
     def __init__(self, vllm_config: VllmConfig, model: Model) -> None:
         self.model = model
+        self.vocab = vllm_config.model_config.get_vocab_size()
         self.max_model_len = vllm_config.model_config.max_model_len
         self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self.requests: dict[str, Request] = {}
@@ -117,21 +118,21 @@ class Runner:
 
     def update(self, out: SchedulerOutput) -> None:
         for req_id in sorted(out.finished_req_ids | (out.preempted_req_ids or set())):
-            req = self.requests.pop(req_id, None)
-            if req is not None:
-                self.free_slots.append(req.slot)
+            self._remove(req_id)
         for new in out.scheduled_new_reqs:
-            self.requests.pop(new.req_id, None)
+            # A streaming-input continuation comes back under the same id.
+            self._remove(new.req_id)
             params = new.sampling_params
             if params is None:
                 raise RuntimeError("pooling models are not supported")
-            row = sampler.row_params(params, new.prompt_len)
+            seed = params.seed if params.seed is not None else random.getrandbits(31)
+            row = sampler.row_params(params, new.prompt_len, self.vocab, seed)
             # One more than the context: the last sampled token is never an input.
             tokens = torch.zeros(self.max_model_len + 1, dtype=torch.int32)
             n = len(new.prefill_token_ids)
             tokens[:n] = torch.tensor(new.prefill_token_ids, dtype=torch.int32)
-            seed = params.seed if params.seed is not None else random.getrandbits(31)
             self.requests[new.req_id] = Request(
+                req_id=new.req_id,
                 slot=self.free_slots.pop(),
                 tokens=tokens,
                 num_tokens=n,
@@ -139,7 +140,6 @@ class Runner:
                 block_ids=[list(ids) for ids in new.block_ids],
                 sampling=row,
                 host_sampled=sampler.needs_host(row, self.model.max_device_top_k),
-                device_seed=seed,
             )
         cached = out.scheduled_cached_reqs
         for req_id, computed, new_blocks in zip(
@@ -154,11 +154,15 @@ class Runner:
                 for ids, more in zip(req.block_ids, new_blocks, strict=True):
                     ids.extend(more)
 
-    def commit(self, req_id: str, pos: int, token: int) -> None:
+    def _remove(self, req_id: str) -> None:
+        req = self.requests.pop(req_id, None)
+        if req is not None:
+            self.free_slots.append(req.slot)
+
+    def commit(self, req: Request, pos: int, token: int) -> None:
         """Record a device-sampled token once the host has read it."""
-        req = self.requests.get(req_id)
-        if req is None or pos >= req.num_tokens:
-            return  # finished, or preempted and back with fewer tokens
+        if self.requests.get(req.req_id) is not req:
+            return  # finished, preempted, or replaced by a continuation
         req.tokens[pos] = token
         if req.pending == pos:
             req.pending = -1
@@ -185,7 +189,11 @@ class Runner:
             raise RuntimeError("a step reaches past the request's known tokens")
         sample = ends == known
         pending = np.array([r.pending == s for r, s in zip(reqs, starts, strict=True)])
-        host = np.array([r.host_sampled for r in reqs]) & sample
+        # The first token always comes from the host sampler, so whether a
+        # prefix hit turns a prompt's last token into a decode row does not
+        # change which sampler draws it.
+        first = np.array([r.num_tokens == r.sampling.prompt_len for r in reqs])
+        host = (np.array([r.host_sampled for r in reqs]) | first) & sample
         groups = len(reqs[0].block_ids)
         tables = []
         for g in range(groups):
@@ -201,11 +209,11 @@ class Runner:
                 temperature=np.array(
                     [r.sampling.params.temperature for r in reqs], dtype=np.float32
                 ),
-                top_k=np.array([r.sampling.params.top_k for r in reqs], dtype=np.int32),
+                top_k=np.array([r.sampling.top_k for r in reqs], dtype=np.int32),
                 top_p=np.array(
                     [r.sampling.params.top_p for r in reqs], dtype=np.float32
                 ),
-                seed=np.array([r.device_seed for r in reqs], dtype=np.int64),
+                seed=np.array([r.sampling.seed for r in reqs], dtype=np.int64),
             )
         return Batch(
             slots=np.array([r.slot for r in reqs], dtype=np.int32),
@@ -230,19 +238,24 @@ class Runner:
             # Penalties and grammars read the previous tokens; read them first.
             for earlier in list(self.unresolved):
                 earlier.resolve()
-            if out.logits is None:
-                raise RuntimeError("the model listed logit rows without logits")
+            if out.logits is None or out.logits.shape != (
+                len(out.logit_rows),
+                self.vocab,
+            ):
+                raise RuntimeError("the model's logits do not match its logit rows")
             logprobs = self._sample_host(step, out.logits, grammar, tokens)
         logit_rows = set(out.logit_rows)
         if not all(batch.sample[i] for i in logit_rows):
             raise RuntimeError("the model returned logits for a row that samples none")
+        if not set(np.flatnonzero(batch.host_logits).tolist()) <= logit_rows:
+            raise RuntimeError("the model returned no logits for a host-sampled row")
         device_rows = [
             i for i in range(batch.num_rows) if batch.sample[i] and i not in logit_rows
         ]
         device = []
         for i in device_rows:
             req = self.requests[step.req_ids[i]]
-            device.append((i, req.num_tokens))
+            device.append((i, req, req.num_tokens))
             req.pending = req.num_tokens
             req.num_tokens += 1
         if device_rows and out.device_tokens is None:

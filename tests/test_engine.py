@@ -103,7 +103,7 @@ def test_seeded_device_sampling_is_batch_invariant(llm: LLM) -> None:
     alone = [generate(llm, [p], params)[0] for p in batch]
     assert generate(llm, batch, params) == alone
     # Device rows: the reference sampler with the seed, position by position.
-    # The first token comes from the host sampler after prefill.
+    # The first token of every request comes from the host sampler.
     for p, out in zip(batch, alone, strict=True):
         seq = [*p, out[0]]
         for token in out[1:]:
@@ -125,6 +125,33 @@ def test_logprobs_come_from_the_host_sampler(llm: LLM) -> None:
         assert entry[token].logprob == pytest.approx(float(expected[token]), abs=1e-4)
         assert entry[token].rank == 1
         seq.append(token)
+
+
+def test_logprob_widths_differ_within_a_step(llm: LLM) -> None:
+    batch = prompts(3, 30)
+    outs = llm.generate(
+        [{"prompt_token_ids": p} for p in batch],
+        [
+            SamplingParams(max_tokens=4, temperature=0, logprobs=1, ignore_eos=True),
+            GREEDY,
+            SamplingParams(max_tokens=4, temperature=0, logprobs=3, ignore_eos=True),
+        ],
+        use_tqdm=False,
+    )
+    widths = [len(entry or {}) for entry in outs[0].outputs[0].logprobs or []]
+    assert widths
+    assert all(w in {1, 2} for w in widths)
+    assert outs[1].outputs[0].logprobs is None
+    for entry in outs[2].outputs[0].logprobs or []:
+        assert len(entry or {}) in {3, 4}
+
+
+def test_top_k_above_the_vocabulary_is_off(llm: LLM) -> None:
+    (p,) = prompts(1, 20)
+    params = SamplingParams(
+        max_tokens=4, temperature=0.8, top_k=VOCAB + 1, seed=3, ignore_eos=True
+    )
+    assert len(generate(llm, [p], params)[0]) == 4
 
 
 def test_host_and_device_rows_share_steps(llm: LLM) -> None:
@@ -163,8 +190,9 @@ def test_structured_output_is_enforced(llm: LLM) -> None:
     assert out.text in {"yes", "no"}
 
 
+@pytest.mark.parametrize("kind", ["greedy", "seeded_host"])
 def test_preemption_resumes_with_the_same_tokens(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
     preempted: set[str] = set()
     update = Runner.update
@@ -178,6 +206,20 @@ def test_preemption_resumes_with_the_same_tokens(
     # 5 blocks each: they cannot all run at once.
     small = make_llm(fake={"fake_kv_bytes": 8 * 2 * 16 * 64 * 2 * 2}, max_model_len=96)
     batch = prompts(4, 40)
-    params = SamplingParams(max_tokens=40, temperature=0, ignore_eos=True)
-    assert generate(small, batch, params) == [greedy_reference(p, 40) for p in batch]
+    if kind == "greedy":
+        params = SamplingParams(max_tokens=40, temperature=0, ignore_eos=True)
+        expected = [greedy_reference(p, 40) for p in batch]
+    else:
+        # A penalty keeps the request on the host sampler, whose draws depend
+        # only on the seed and the position.
+        params = SamplingParams(
+            max_tokens=40,
+            temperature=0.8,
+            seed=5,
+            repetition_penalty=1.1,
+            ignore_eos=True,
+        )
+        expected = [generate(small, [p], params)[0] for p in batch]
+    preempted.clear()
+    assert generate(small, batch, params) == expected
     assert preempted

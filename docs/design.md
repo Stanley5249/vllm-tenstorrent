@@ -41,4 +41,6 @@ A prebuilt wheel works too: `uv build --wheel` of the same revision gives a 40 M
 - No speculative decoding, LoRA, pooling models, `prompt_logprobs` or `bad_words`.
 - `tool_choice="required"` and named tools are not enforced for Gemma 4, because vLLM sets no structural tag for its tool format (vllm-project/vllm#53363). `auto` works.
 - `min_tokens`, penalties, logprobs and grammars move a request to the host sampler.
+- A seed fixes the draws of each sampler, as a function of the seed and the position: the host's draws survive preemption. The device and host samplers draw differently, so a seeded request on the device sampler may change its tokens when a step falls back to host logits (Gemma 4 does when another row in its decode step needs the host) or when it resumes after preemption, because the resumed prefill samples on the host. The first token always comes from the host.
+- `logprobs=-1`, `logprob_token_ids` and logprob modes other than `raw_logprobs` are rejected. `async_scheduling_depth` must be 2.
 - At exit, vLLM's `cleanup_dist_env_and_memory` calls `torch.accelerator.empty_cache()` without an accelerator and logs a traceback. It is harmless.

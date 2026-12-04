@@ -7,6 +7,7 @@ at most `max_num_seqs` of them, so the per-row loops are cheap next to the
 vocabulary-wide tensor ops.
 """
 
+import hashlib
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -25,7 +26,8 @@ class RowParams:
 
     params: SamplingParams
     prompt_len: int
-    generator: torch.Generator | None
+    seed: int  # the request's seed, or a random one
+    top_k: int  # -1 when top-k is off, also for top_k >= vocab
     stop_ids: list[int] = field(default_factory=list)
 
     @property
@@ -35,21 +37,31 @@ class RowParams:
     @property
     def num_logprobs(self) -> int:
         n = self.params.logprobs
-        return -1 if n is None else (n if n >= 0 else -1)
+        return -1 if n is None else n
 
 
-def row_params(params: SamplingParams, prompt_len: int) -> RowParams:
-    generator = None
-    if params.seed is not None:
-        generator = torch.Generator().manual_seed(params.seed)
+def row_params(
+    params: SamplingParams, prompt_len: int, vocab: int, seed: int
+) -> RowParams:
+    top_k = params.top_k if 0 < params.top_k < vocab else -1
     stop_ids = sorted(params.all_stop_token_ids) if params.min_tokens else []
-    return RowParams(params, prompt_len, generator, stop_ids)
+    return RowParams(params, prompt_len, seed, top_k, stop_ids)
+
+
+def generator(seed: int, position: int) -> torch.Generator:
+    """The random state of one draw, from the seed and the token's position.
+
+    A preempted request then draws the same tokens again when it resumes.
+    """
+    data = np.array([seed, position], dtype=np.int64).tobytes()
+    digest = hashlib.blake2b(data, digest_size=8).digest()
+    return torch.Generator().manual_seed(int.from_bytes(digest, "little") >> 1)
 
 
 def needs_host(row: RowParams, max_device_top_k: int) -> bool:
     """Whether every token of the request must be sampled on the host."""
     p = row.params
-    top_k_ok = 0 < p.top_k <= max_device_top_k or row.greedy
+    top_k_ok = 0 < row.top_k <= max_device_top_k or row.greedy
     return (
         max_device_top_k == 0
         or not top_k_ok
@@ -87,7 +99,7 @@ def sample(
     ):
         _process(logits[i], row, history, mask, vocab)
     tokens = torch.empty(len(rows), dtype=torch.int64)
-    for i, row in enumerate(rows):
+    for i, (row, history) in enumerate(zip(rows, histories, strict=True)):
         x = logits[i]
         if row.greedy:
             tokens[i] = x.argmax()
@@ -96,11 +108,12 @@ def sample(
         if row.params.min_p > _EPS:
             probs = x.softmax(-1)
             x.masked_fill_(probs < row.params.min_p * probs.max(), -torch.inf)
-        k = torch.tensor([row.params.top_k]) if row.params.top_k > 0 else None
+        k = torch.tensor([row.top_k]) if row.top_k > 0 else None
         p = torch.tensor([row.params.top_p]) if row.params.top_p < 1 else None
         x = apply_top_k_top_p_pytorch(x[None], k, p)[0]
         # Exponential race: argmax(p / q) with q ~ Exp(1) draws from p.
-        q = torch.empty_like(x).exponential_(generator=row.generator)
+        draw = generator(row.seed, len(history))
+        q = torch.empty_like(x).exponential_(generator=draw)
         tokens[i] = (x.softmax(-1) / q).argmax()
     logprobs = None if raw is None else _logprobs(raw, tokens, rows)
     return tokens.to(torch.int32), logprobs

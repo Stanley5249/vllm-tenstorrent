@@ -65,6 +65,11 @@ class Batch:
     row instead of a device-sampled token; a model may return logits for other
     sampled rows too. `device_sampling` is None when the model declared no
     device sampler.
+
+    The arrays and tensors are the runner's and valid only during `execute`.
+    A slot is free again once its request finishes or is preempted, and a new
+    request may take it in the next step; a model keeps no per-slot state
+    beyond what it needs to resolve pending tokens.
     """
 
     slots: npt.NDArray[np.int32]  # int32 [rows]
@@ -91,6 +96,9 @@ class StepOutput:
     sampled row was sampled on the device: `device_tokens()` waits for the
     step and returns int32 [rows], whose entries for logit rows and unsampled
     rows are undefined. It is None when the step sampled no row on the device.
+
+    The runner calls `device_tokens` once, possibly after one more `execute`,
+    so its result must not come from a buffer that the next step overwrites.
     """
 
     logit_rows: list[int]

@@ -51,7 +51,12 @@ class TTWorker(WorkerBase):
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         if load_dummy_weights:
             raise ValueError("dummy weights are not supported")
-        self.model = self.model_cls.load(self.vllm_config, self.mesh)
+        try:
+            self.model = self.model_cls.load(self.vllm_config, self.mesh)
+        except:
+            # EngineCore's cleanup guard starts after the executor exists.
+            self.shutdown()
+            raise
         self.runner = Runner(self.vllm_config, self.model)
 
     def _model(self) -> Model:
@@ -115,9 +120,16 @@ class TTWorker(WorkerBase):
 
     @override
     def shutdown(self) -> None:
-        if self.model is not None:
-            self.model.close()
-            self.model = None
-        if self.mesh is not None and self.mesh_spec is not None:
-            device.close_mesh(self.mesh, self.mesh_spec)
-            self.mesh = None
+        model, mesh, self.model, self.runner, self.mesh = (
+            self.model,
+            self.mesh,
+            None,
+            None,
+            None,
+        )
+        try:
+            if model is not None:
+                model.close()
+        finally:
+            if mesh is not None and self.mesh_spec is not None:
+                device.close_mesh(mesh, self.mesh_spec)
