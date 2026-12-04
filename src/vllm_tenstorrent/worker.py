@@ -12,7 +12,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
-from vllm_tenstorrent import device
+from vllm_tenstorrent import device, scheduler
 from vllm_tenstorrent.model import MeshSpec, Model, resolve_model_class
 from vllm_tenstorrent.runner import Runner
 
@@ -91,6 +91,11 @@ class TTWorker(WorkerBase):
         return self._model().kv_cache_memory()
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
+        # The scheduler checks this too, but only after warmup and outside the
+        # engine's cleanup guard; fail here first, before the mesh warms up.
+        scheduler.check_budget(
+            self.vllm_config.scheduler_config, scheduler.chunk_grid(kv_cache_config)
+        )
         self._model().init_kv_cache(kv_cache_config)
 
     @override

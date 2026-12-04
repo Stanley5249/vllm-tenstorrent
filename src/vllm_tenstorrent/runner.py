@@ -70,30 +70,37 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self,
         step: _Step,
         tokens: list[list[int]],
-        device_rows: list[tuple[int, int]],
+        device_rows: list[int],
         logprobs: LogprobsLists | None,
     ) -> None:
-        self.step = step
+        # Only what resolving needs, not the step: its batch holds readers of
+        # earlier outputs, which would chain every step of a long decode.
+        self.req_ids = step.req_ids
         self.tokens = tokens
-        self.device_rows = device_rows  # (row, position of its token)
+        # (row, request, position of its token)
+        self._writes: list[tuple[int, Request, int]] = [
+            (i, step.reqs[i], step.reqs[i].num_tokens) for i in device_rows
+        ]
+        self._read = step.output.device_tokens if device_rows else None
         self.logprobs = logprobs
         self._output: ModelRunnerOutput | None = None
 
     def resolve(self) -> ModelRunnerOutput:
         if self._output is None:
-            read = self.step.output.device_tokens
-            if self.device_rows and read is not None:
-                values = read()
-                for i, pos in self.device_rows:
-                    req, token = self.step.reqs[i], int(values[i])
+            if self._read is not None:
+                values = self._read()
+                for i, req, pos in self._writes:
+                    token = int(values[i])
                     self.tokens[i] = [token]
                     # A finished or replaced request is no longer in the
                     # runner; writing to it is harmless.
                     req.tokens[pos] = token
                     if req.pending is not None and req.pending[0] is self:
                         req.pending = None
+            self._read = None
+            self._writes.clear()
             self._output = ModelRunnerOutput(
-                req_ids=self.step.req_ids,
+                req_ids=self.req_ids,
                 sampled_token_ids=self.tokens,
                 logprobs=self.logprobs,
             )
@@ -243,8 +250,7 @@ class Runner:
         ]
         if device_rows and out.device_tokens is None:
             raise RuntimeError("the model sampled no row on the device")
-        device = [(i, step.reqs[i].num_tokens) for i in device_rows]
-        output = AsyncOutput(step, tokens, device, logprobs)
+        output = AsyncOutput(step, tokens, device_rows, logprobs)
         for i in device_rows:
             req = step.reqs[i]
             req.pending = (output, i)

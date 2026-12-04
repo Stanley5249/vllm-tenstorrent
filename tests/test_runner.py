@@ -1,5 +1,7 @@
 """Runner state for scheduler outputs that `LLM` cannot easily produce."""
 
+import gc
+import weakref
 from types import SimpleNamespace
 from typing import cast
 
@@ -82,3 +84,40 @@ def test_a_continuation_reuses_the_slot_and_ignores_late_tokens() -> None:
 
     runner.update(step([], finished={"a"}))
     assert runner.free_slots == [0]
+
+
+def decode(req_id: str, computed: int) -> SchedulerOutput:
+    cached = CachedRequestData(
+        req_ids=[req_id],
+        new_token_ids=[[]],
+        new_block_ids=[None],
+        num_computed_tokens=[computed],
+        num_output_tokens=[computed - 7],
+    )
+    return SchedulerOutput(
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=cached,
+        num_scheduled_tokens={req_id: 1},
+        total_num_scheduled_tokens=1,
+        scheduled_spec_decode_tokens={},
+        scheduled_encoder_inputs={},
+        finished_req_ids=set(),
+        free_encoder_mm_hashes=[],
+    )
+
+
+def test_resolved_outputs_are_not_kept_alive_by_later_steps() -> None:
+    cfg = config(max_num_seqs=1)
+    model = FakeModel(cfg)
+    model.kv = np.full((4, BLOCK), -1, dtype=np.int64)
+    runner = Runner(cfg, model)
+    runner.execute(step([new("a", list(range(10, 18)), 1)]))
+    previous = runner.sample(None)
+    first = weakref.ref(previous)
+    for computed in range(8, 14):
+        runner.execute(decode("a", computed))
+        current = runner.sample(None)
+        previous.get_output()  # the engine reads step N after submitting N+1
+        previous = current
+    gc.collect()
+    assert first() is None

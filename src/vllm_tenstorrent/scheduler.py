@@ -15,11 +15,32 @@ of a step on its own, with no separate long-prefill threshold.
 from math import lcm
 from typing import TYPE_CHECKING, override
 
+from vllm.config import SchedulerConfig
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 if TYPE_CHECKING:
     from vllm.v1.request import Request
+
+
+def chunk_grid(config: KVCacheConfig) -> int:
+    """The lcm of the KV cache groups' block sizes."""
+    groups = config.kv_cache_groups
+    return lcm(*(g.block_size for g in groups)) if groups else 1
+
+
+def check_budget(config: SchedulerConfig, grid: int) -> None:
+    """Refuse budgets under which a chunk can never reach the grid.
+
+    The worker calls this before warmup, inside the engine's cleanup guard.
+    """
+    caps = {"--max-num-batched-tokens": config.max_num_batched_tokens}
+    if config.long_prefill_token_threshold > 0:
+        caps["--long-prefill-token-threshold"] = config.long_prefill_token_threshold
+    for flag, cap in caps.items():
+        if cap < grid:
+            raise ValueError(f"{flag} {cap} is below the {grid}-token KV block grid")
 
 
 class _GridSplit(Scheduler):
@@ -27,13 +48,8 @@ class _GridSplit(Scheduler):
         super().__init__(*args, **kwargs)  # pyrefly: ignore[bad-argument-type]
         if self.has_mamba_layers:
             raise ValueError("Mamba layers are not supported")
-        groups = self.kv_cache_config.kv_cache_groups
-        self.grid = lcm(*(g.block_size for g in groups)) if groups else 1
-        if self.grid > self.max_num_scheduled_tokens:
-            raise ValueError(
-                f"--max-num-batched-tokens must be at least the {self.grid}-token "
-                "KV block grid"
-            )
+        self.grid = chunk_grid(self.kv_cache_config)
+        check_budget(self.scheduler_config, self.grid)
         self.need_mamba_block_aligned_split = self.grid > 1
 
     @override

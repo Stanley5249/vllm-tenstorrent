@@ -107,6 +107,11 @@ def test_prefill_chunks_start_on_the_block_grid(
     assert all(s % 16 == 0 for s in starts)
 
 
+def test_a_threshold_below_the_grid_is_refused() -> None:
+    with pytest.raises(ValueError, match="long-prefill-token-threshold"):
+        make_llm(long_prefill_token_threshold=8)
+
+
 def test_prefix_hits_read_the_shared_blocks(llm: LLM) -> None:
     batch = prompts(4, 120, shared=96)
     first = generate(llm, batch[:1], GREEDY)
