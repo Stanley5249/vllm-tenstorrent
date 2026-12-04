@@ -20,6 +20,22 @@ from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 _EPS = 1e-5
 
 
+def unsupported(params: SamplingParams) -> str | None:
+    """Why this sampler cannot serve the request, or None if it can."""
+    if (
+        params.prompt_logprobs is not None
+        or params.prompt_logprob_token_ids is not None
+    ):
+        return "prompt_logprobs is not supported"
+    if params.bad_words or params.bad_words_token_ids:
+        return "bad_words is not supported"
+    if params.logprob_token_ids is not None:
+        return "logprob_token_ids is not supported"
+    if params.logprobs is not None and params.logprobs < 0:
+        return "logprobs of the whole vocabulary are not supported"
+    return None
+
+
 @dataclass
 class RowParams:
     """A request's sampling parameters, normalized once when it is added."""

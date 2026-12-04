@@ -7,12 +7,12 @@ from vllm.logger import init_logger
 from vllm.platforms.interface import Platform, PlatformEnum
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from vllm.config import ModelConfig, VllmConfig
     from vllm.inputs import EngineInput
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
 else:
-    VllmConfig = EngineInput = PoolingParams = SamplingParams = object
+    ModelConfig = VllmConfig = EngineInput = PoolingParams = SamplingParams = object
 
 logger = init_logger(__name__)
 
@@ -93,11 +93,8 @@ class TTPlatform(Platform):
             raise ValueError("speculative decoding is not supported")
         if vllm_config.lora_config is not None:
             raise ValueError("LoRA is not supported")
-        model = vllm_config.model_config
-        if model is not None and model.runner_type != "generate":
-            raise ValueError("only generative models are supported")
-        if model is not None and model.logprobs_mode != "raw_logprobs":
-            raise ValueError("only raw_logprobs is supported")
+        if vllm_config.model_config is not None:
+            _check_model(vllm_config.model_config)
         # Batch.pending marks one unread token per request: at most one step
         # may be in flight behind the one being scheduled.
         if vllm_config.scheduler_config.async_scheduling_depth != 2:  # noqa: PLR2004
@@ -112,14 +109,26 @@ class TTPlatform(Platform):
     ) -> None:
         from vllm.sampling_params import SamplingParams
 
+        from vllm_tenstorrent import sampler
+
+        # The Python frontend calls this; the Rust frontend does not, so the
+        # scheduler repeats the check (`scheduler._GridSplit.add_request`).
         del processed_inputs
         if not isinstance(params, SamplingParams):
             raise TypeError("only sampling requests are supported")
-        if params.prompt_logprobs is not None:
-            raise ValueError("prompt_logprobs is not supported")
-        if params.bad_words:
-            raise ValueError("bad_words is not supported")
-        if params.logprob_token_ids is not None:
-            raise ValueError("logprob_token_ids is not supported")
-        if params.logprobs is not None and params.logprobs < 0:
-            raise ValueError("logprobs of the whole vocabulary are not supported")
+        if (reason := sampler.unsupported(params)) is not None:
+            raise ValueError(reason)
+
+
+def _check_model(model: ModelConfig) -> None:
+    if model.runner_type != "generate":
+        raise ValueError("only generative models are supported")
+    if model.logprobs_mode != "raw_logprobs":
+        raise ValueError("only raw_logprobs is supported")
+    # The runner passes token IDs only: no encoder inputs or embeddings.
+    if model.supports_multimodal_inputs:
+        raise ValueError(
+            "multimodal inputs are not supported; pass --language-model-only"
+        )
+    if model.enable_prompt_embeds:
+        raise ValueError("prompt embeddings are not supported")

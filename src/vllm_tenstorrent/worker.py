@@ -53,11 +53,11 @@ class TTWorker(WorkerBase):
             raise ValueError("dummy weights are not supported")
         try:
             self.model = self.model_cls.load(self.vllm_config, self.mesh)
+            self.runner = Runner(self.vllm_config, self.model)
         except:
             # EngineCore's cleanup guard starts after the executor exists.
             self.shutdown()
             raise
-        self.runner = Runner(self.vllm_config, self.model)
 
     def _model(self) -> Model:
         if self.model is None:
@@ -93,9 +93,7 @@ class TTWorker(WorkerBase):
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         # The scheduler checks this too, but only after warmup and outside the
         # engine's cleanup guard; fail here first, before the mesh warms up.
-        scheduler.check_budget(
-            self.vllm_config.scheduler_config, scheduler.chunk_grid(kv_cache_config)
-        )
+        scheduler.check_config(kv_cache_config, self.vllm_config.scheduler_config)
         self._model().init_kv_cache(kv_cache_config)
 
     @override

@@ -16,6 +16,7 @@ from vllm.sampling_params import StructuredOutputsParams
 from vllm.v1.core.sched.output import SchedulerOutput
 
 from vllm_tenstorrent.model import Batch, StepOutput
+from vllm_tenstorrent.platform import TTPlatform
 from vllm_tenstorrent.runner import Runner
 from vllm_tenstorrent.testing import FakeModel, device_sample, reference_logits
 
@@ -107,9 +108,46 @@ def test_prefill_chunks_start_on_the_block_grid(
     assert all(s % 16 == 0 for s in starts)
 
 
-def test_a_threshold_below_the_grid_is_refused() -> None:
-    with pytest.raises(ValueError, match="long-prefill-token-threshold"):
-        make_llm(long_prefill_token_threshold=8)
+@pytest.mark.parametrize(
+    ("flag", "kwargs"),
+    [
+        ("long-prefill-token-threshold", {"long_prefill_token_threshold": 8}),
+        ("max-num-scheduled-tokens", {"max_num_scheduled_tokens": 8}),
+    ],
+)
+def test_a_budget_below_the_grid_is_refused(
+    flag: str, kwargs: dict[str, object]
+) -> None:
+    with pytest.raises(ValueError, match=flag):
+        make_llm(**kwargs)
+
+
+def test_multimodal_inputs_are_refused() -> None:
+    with pytest.raises(ValueError, match="language-model-only"):
+        make_llm(language_model_only=False)
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        SamplingParams(max_tokens=4, prompt_logprobs=1),
+        SamplingParams(max_tokens=4, logprob_token_ids=[1, 2]),
+    ],
+    ids=["prompt_logprobs", "logprob_token_ids"],
+)
+def test_the_scheduler_refuses_what_the_frontend_did_not_check(
+    llm: LLM, params: SamplingParams, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The Rust frontend skips TTPlatform.validate_request.
+    monkeypatch.setattr(TTPlatform, "validate_request", classmethod(lambda *_: None))
+    [out] = llm.generate(
+        [{"prompt_token_ids": prompts(1, 20)[0]}], params, use_tqdm=False
+    )
+    assert out.outputs[0].finish_reason == "error"
+    assert list(out.outputs[0].token_ids) == []
+    # The engine keeps serving.
+    batch = prompts(2, 20)
+    assert generate(llm, batch, GREEDY) == [greedy_reference(p, 12) for p in batch]
 
 
 def test_prefix_hits_read_the_shared_blocks(llm: LLM) -> None:
