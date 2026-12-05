@@ -27,6 +27,8 @@ vllm-tenstorrent is a vLLM platform plugin. vLLM keeps the frontend, the schedul
 
 **A torch host sampler.** The CPU runner's sampler needs `vllm._cpu_ops`, which an empty build does not have. `sampler.py` implements the rest of `SamplingParams` in plain torch: penalties, logit bias, allowed tokens, min-p, min-tokens, logprobs and grammar bitmasks. A request that needs any of them, or top-k above the model's `max_device_top_k`, is sampled on the host for its whole life; other rows in the same step still sample on the device.
 
+A CPU build of vLLM (d865a2) would provide that sampler, and its probabilities matched `sampler.py` on all nine sampling cases we compared. We kept `sampler.py` for three reasons. The CPU build takes 9.4 minutes instead of 2.5 and installs 229 MB instead of 152 MB, plus the intel-openmp, numba and torchcodec dependencies. With `VLLM_TARGET_DEVICE=cpu` at runtime, vLLM picks `CpuPlatform` over this plugin, so the comparison left the variable unset and loaded the CPU kernels by hand. And upstream's sampler expects the CPU runner's input batch and request state, which have no device-sampling path. `sampler.py` follows upstream where they differed: the grammar masks the logits before the raw logprobs, and a token's rank counts ties on the logits.
+
 **The model owns the device; the worker owns the mesh.** `Model.mesh_spec` says which mesh, fabric, trace region and L1 size the model needs. The worker opens the mesh before `load` and closes it after `close`, so the fabric is reset even when the model fails.
 
 **No Rust in this package.** The Rust frontend is upstream's and needs no changes. The runner's per-step work is small Python next to millisecond device steps; move it to Rust only if a profile says so.

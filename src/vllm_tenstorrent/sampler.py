@@ -107,13 +107,18 @@ def sample(
 
     Returns the tokens int32 [n] and, when any row asks for logprobs, raw
     logprobs of the sampled token followed by the top ones, for every row.
+    As upstream, the grammar masks the logits before the raw logprobs.
     """
-    raw = logits.clone() if any(r.num_logprobs >= 0 for r in rows) else None
     vocab = logits.shape[1]
-    for i, (row, history, mask) in enumerate(
-        zip(rows, histories, bitmasks, strict=True)
-    ):
-        _process(logits[i], row, history, mask, vocab)
+    ids = torch.arange(vocab)
+    for i, mask in enumerate(bitmasks):
+        if mask is not None:
+            words = torch.from_numpy(mask.astype(np.int64))
+            allowed = ((words[ids // 32] >> (ids % 32)) & 1).bool()
+            logits[i].masked_fill_(~allowed, -torch.inf)
+    raw = logits.clone() if any(r.num_logprobs >= 0 for r in rows) else None
+    for i, (row, history) in enumerate(zip(rows, histories, strict=True)):
+        _process(logits[i], row, history, vocab)
     tokens = torch.empty(len(rows), dtype=torch.int64)
     for i, (row, history) in enumerate(zip(rows, histories, strict=True)):
         x = logits[i]
@@ -136,11 +141,7 @@ def sample(
 
 
 def _process(
-    x: torch.Tensor,
-    row: RowParams,
-    history: torch.Tensor,
-    mask: npt.NDArray[np.int32] | None,
-    vocab: int,
+    x: torch.Tensor, row: RowParams, history: torch.Tensor, vocab: int
 ) -> None:
     p = row.params
     output = history[row.prompt_len :].long()
@@ -162,26 +163,19 @@ def _process(
     if p.frequency_penalty != 0 or p.presence_penalty != 0:
         counts = torch.bincount(output, minlength=vocab)[:vocab].to(x.dtype)
         x -= p.frequency_penalty * counts + p.presence_penalty * (counts > 0)
-    if mask is not None:
-        words = torch.from_numpy(mask.astype(np.int64))
-        ids = torch.arange(vocab)
-        allowed = ((words[ids // 32] >> (ids % 32)) & 1).bool()
-        x.masked_fill_(~allowed, -torch.inf)
 
 
 def _logprobs(
     raw: torch.Tensor, tokens: torch.Tensor, rows: list[RowParams]
 ) -> LogprobsLists:
     k = max(r.num_logprobs for r in rows)
-    lp = raw.log_softmax(-1)
-    chosen = lp.gather(1, tokens[:, None])
-    ranks = (lp > chosen).sum(-1) + 1
-    top = lp.topk(k, dim=-1) if k > 0 else None
+    # Rank and order on the logits, as upstream does: log_softmax rounding
+    # would turn near ties into ties.
+    ranks = (raw >= raw.gather(1, tokens[:, None])).sum(-1)  # ties count
     ids = tokens[:, None]
-    values = chosen
-    if top is not None:
-        ids = torch.cat([ids, top.indices], 1)
-        values = torch.cat([values, top.values], 1)
+    if k > 0:
+        ids = torch.cat([ids, raw.topk(k, dim=-1).indices], 1)
+    values = raw.log_softmax(-1).gather(1, ids)
     return LogprobsLists(
         ids.to(torch.int32).numpy(), values.numpy(), ranks.to(torch.int32).numpy()
     )

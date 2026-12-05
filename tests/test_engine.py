@@ -247,9 +247,15 @@ def test_structured_output_is_enforced(llm: LLM) -> None:
         structured_outputs=StructuredOutputsParams(choice=["yes", "no"]),
         # The grammar ends on Gemma's <end_of_turn>, which LLM does not stop on.
         stop_token_ids=[106],
+        logprobs=1,
     )
     out = llm.generate(["Answer:"], params, use_tqdm=False)[0].outputs[0]
     assert out.text in {"yes", "no"}
+    # As upstream, logprobs follow the grammar, so greedy tokens rank first.
+    assert out.logprobs is not None
+    for token, entry in zip(out.token_ids, out.logprobs, strict=True):
+        assert entry is not None
+        assert entry[token].rank == 1
 
 
 @pytest.mark.parametrize("kind", ["greedy", "seeded_host"])
