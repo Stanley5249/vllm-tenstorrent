@@ -31,7 +31,7 @@ platforms = [{ platform = "linux-64", glibc = "2.34" }]
 # The native libraries the ttnn wheel loads, from the same fork release.
 [tool.pixi.dependencies]
 python = "3.12.*"
-tt-metal = { url = "https://github.com/Stanley5249/tt-metal/releases/download/v0.82.0-conda.1/tt-metal-0.82.0%2Bconda.1-0.conda", sha256 = "c0b086d9e0739ad0bffc8583b595e012053142425178dfc816451924b31549dd" }
+tt-metal = { url = "https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.2/tt-metal-0.83.0%2Bconda.2-0.conda", sha256 = "955668d6800abac9d78475c7c6a3db94801352b8d164d24244d5f7593d3ff9fe" }
 
 [tool.pixi.activation.env]
 LD_LIBRARY_PATH = "$CONDA_PREFIX/lib"
@@ -50,7 +50,7 @@ vllm-tenstorrent = { path = ".", editable = true }
 torch = { url = "https://download.pytorch.org/whl/cpu/torch-2.14.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl" }
 # vLLM's model registry imports upstream's Gemma 4 module, which needs it.
 torchvision = { url = "https://download.pytorch.org/whl/cpu/torchvision-0.29.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl" }
-ttnn = { url = "https://github.com/Stanley5249/tt-metal/releases/download/v0.82.0-conda.1/ttnn-0.82.0%2Bconda.1-cp312-cp312-linux_x86_64.whl" }
+ttnn = { url = "https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.2/ttnn-0.83.0%2Bconda.2-cp312-cp312-linux_x86_64.whl" }
 # Upstream main with Model Runner V2 and the Rust frontend, built from source
 # (about 4 minutes, needs cargo); see docs/design.md#building-vllm.
 vllm = { git = "https://github.com/vllm-project/vllm.git", rev = "d865a269aa219b5cdebd9a6388711e90cc603e07" }
