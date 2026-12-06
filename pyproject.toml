@@ -6,10 +6,15 @@ readme = "README.md"
 requires-python = ">=3.12,<3.13"
 license = "MIT OR Apache-2.0"
 license-files = ["LICENSE-APACHE", "LICENSE-MIT"]
-# Unpinned: the workspace below, and every consumer, picks the builds. vLLM must
-# be an `empty` target build of a revision with Model Runner V2 and the Rust
+# The workspace below, and every consumer, picks the builds. vLLM must be an
+# `empty` target build of a revision with Model Runner V2 and the Rust
 # frontend; torch the CPU build; ttnn a wheel of the matching tt-metal.
-dependencies = ["numpy", "torch", "ttnn", "vllm"]
+dependencies = [
+  "numpy>=1.26.4,<2",
+  "torch>=2.14.0,<3",
+  "ttnn",
+  "vllm",
+]
 
 # vLLM picks this platform when the plugin is the only one that activates.
 [project.entry-points."vllm.platform_plugins"]
@@ -20,7 +25,7 @@ requires = ["uv_build>=0.9.0,<0.10"]
 build-backend = "uv_build"
 
 [dependency-groups]
-dev = ["pyrefly", "pytest"]
+dev = ["pyrefly>=1.5.2,<2", "pytest>=9.2.0,<10", "ruff>=0.17.6,<0.18"]
 
 [tool.pixi.workspace]
 channels = ["conda-forge"]
@@ -45,11 +50,11 @@ VLLM_REQUIRE_RUST_FRONTEND = "1"
 
 [tool.pixi.pypi-dependencies]
 vllm-tenstorrent = { path = ".", editable = true }
-# The CPU build: PyPI's Linux torch is the CUDA build. vLLM's main branch
-# builds against 2.14.
-torch = { url = "https://download.pytorch.org/whl/cpu/torch-2.14.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl" }
+# The CPU build from PyTorch's index: PyPI's Linux torch is the CUDA build.
+# vLLM's main branch builds against 2.14.
+torch = { version = ">=2.14.0,<3", index = "https://download.pytorch.org/whl/cpu" }
 # vLLM's model registry imports upstream's Gemma 4 module, which needs it.
-torchvision = { url = "https://download.pytorch.org/whl/cpu/torchvision-0.29.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl" }
+torchvision = { version = ">=0.29.0,<0.30", index = "https://download.pytorch.org/whl/cpu" }
 ttnn = { url = "https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.2/ttnn-0.83.0%2Bconda.2-cp312-cp312-linux_x86_64.whl" }
 # Upstream main with Model Runner V2 and the Rust frontend, built from source
 # (about 4 minutes, needs cargo); see docs/design.md#building-vllm.
