@@ -11,6 +11,7 @@ license-files = ["LICENSE-APACHE", "LICENSE-MIT"]
 # frontend; torch the CPU build; ttnn a wheel of the matching tt-metal.
 dependencies = [
   "numpy>=1.26.4,<2",
+  "pydantic>=2.14.4,<3",
   "torch>=2.14.0,<3",
   "ttnn",
   "vllm",

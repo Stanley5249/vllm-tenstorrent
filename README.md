@@ -13,7 +13,7 @@ A model package depends on this one and adds an entry point:
 Gemma4ForConditionalGeneration = "tt_models.models.gemma4.tenstorrent:Gemma4"
 ```
 
-`additional_config={"tenstorrent": {"model": "module:Class"}}` overrides the lookup.
+`additional_config={"tenstorrent": {"model": "module:Class"}}` overrides the lookup. The `tenstorrent` section is one flat mapping: the backend owns `model`, and a model class names a Pydantic model of its own keys in `config_type`. Unknown keys fail at startup.
 
 ## Layout
 

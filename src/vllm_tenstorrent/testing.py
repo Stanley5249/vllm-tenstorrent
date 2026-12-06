@@ -13,16 +13,17 @@ engine's later read are covered.
 """
 
 import hashlib
-from typing import Self
+from typing import ClassVar, Self
 
 import numpy as np
 import numpy.typing as npt
 import torch
+from pydantic import BaseModel, ConfigDict
 from vllm.config import VllmConfig
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheLayerConfig
 
-from vllm_tenstorrent.model import Batch, MeshSpec, StepOutput, tenstorrent_config
+from vllm_tenstorrent.model import Batch, MeshSpec, StepOutput, model_settings
 
 LAYERS = ("model.layers.0.self_attn", "model.layers.1.self_attn")
 HEAD_SIZE = 64
@@ -52,13 +53,21 @@ def device_sample(
     return int(top.indices[torch.multinomial(top.values.softmax(-1), 1, generator=g)])
 
 
+class FakeConfig(BaseModel):
+    """FakeModel's keys of the tenstorrent section."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    fake_kv_bytes: int = 64 * 2**20
+
+
 class FakeModel:
     max_device_top_k = MAX_TOP_K
+    config_type: ClassVar[type[BaseModel]] = FakeConfig
 
     def __init__(self, vllm_config: VllmConfig) -> None:
         self.block_size = vllm_config.cache_config.block_size
-        extra = tenstorrent_config(vllm_config)
-        self.kv_bytes = int(extra.get("fake_kv_bytes", 64 * 2**20))
+        self.kv_bytes = model_settings(vllm_config, FakeConfig).fake_kv_bytes
         self.vocab = vllm_config.model_config.get_vocab_size()
         self.kv: npt.NDArray[np.int64] | None = None
         self.last: dict[int, int] = {}  # slot -> last device-sampled token

@@ -5,20 +5,42 @@ step outputs. A model owns its device programs and KV buffers, and decides how
 to execute a step: which rows run as prefill passes, decode traces or anything
 else. Models register a class per Hugging Face architecture under the
 `vllm_tenstorrent.models` entry-point group.
+
+Settings live in vLLM's `additional_config["tenstorrent"]`, one flat section.
+`TenstorrentConfig` owns the backend's keys, and a model class may name a
+Pydantic model of its own keys in `config_type`. The worker validates both at
+startup, so an unknown key fails before the mesh opens.
 """
 
 from collections.abc import Callable
 from dataclasses import dataclass
 from importlib.metadata import entry_points
-from typing import Any, Protocol, Self
+from typing import Any, ClassVar, Protocol, Self
 
 import numpy as np
 import numpy.typing as npt
 import torch
+from pydantic import BaseModel, ConfigDict
 from vllm.config import VllmConfig
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 
 ENTRY_POINT_GROUP = "vllm_tenstorrent.models"
+
+
+class TenstorrentConfig(BaseModel):
+    """The backend's keys of `additional_config["tenstorrent"]`."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    # A model class as "module:Class", overriding the entry points, for tests
+    # and experiments.
+    model: str | None = None
+
+
+class NoConfig(BaseModel):
+    """The `config_type` of a model without keys of its own."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
 
 @dataclass(frozen=True)
@@ -112,6 +134,9 @@ class Model(Protocol):
     # Largest top-k the device sampler supports; 0 when it has none, and every
     # sampled row then asks for host logits.
     max_device_top_k: int
+    # The Pydantic model of this model's keys in the tenstorrent section, or
+    # NoConfig; it should forbid extra keys. Read them with `model_settings`.
+    config_type: ClassVar[type[BaseModel]]
 
     @classmethod
     def mesh_spec(cls, vllm_config: VllmConfig) -> MeshSpec | None:
@@ -148,22 +173,42 @@ class Model(Protocol):
         ...
 
 
-def tenstorrent_config(vllm_config: VllmConfig) -> dict[str, Any]:
-    """The `tenstorrent` section of vLLM's `additional_config`, or empty."""
+def _split_section(vllm_config: VllmConfig) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The tenstorrent section's backend keys and model keys."""
     extra = vllm_config.additional_config
-    if not isinstance(extra, dict):
-        return {}
-    section = extra.get("tenstorrent", {})
-    return dict(section) if isinstance(section, dict) else {}
+    section = extra.get("tenstorrent", {}) if isinstance(extra, dict) else {}
+    if not isinstance(section, dict):
+        raise TypeError('additional_config["tenstorrent"] must be a mapping')
+    backend = TenstorrentConfig.model_fields
+    own = {k: v for k, v in section.items() if k in backend}
+    rest = {k: v for k, v in section.items() if k not in backend}
+    return own, rest
+
+
+def backend_settings(vllm_config: VllmConfig) -> TenstorrentConfig:
+    """The backend's keys of the tenstorrent section, validated."""
+    own, _ = _split_section(vllm_config)
+    return TenstorrentConfig.model_validate(own)
+
+
+def model_settings[T: BaseModel](vllm_config: VllmConfig, config_type: type[T]) -> T:
+    """The model's keys of the tenstorrent section, validated by its schema."""
+    _, rest = _split_section(vllm_config)
+    return config_type.model_validate(rest)
 
 
 def resolve_model_class(vllm_config: VllmConfig) -> type[Model]:
-    """The model class for the configured architecture.
+    """The model class for the configured architecture, with its keys validated.
 
-    `additional_config["tenstorrent"]["model"]`, as "module:Class", overrides
-    the entry points, for tests and experiments.
+    The `model` key overrides the entry points.
     """
-    override = tenstorrent_config(vllm_config).get("model")
+    model_cls = _find_model_class(vllm_config)
+    model_settings(vllm_config, model_cls.config_type)
+    return model_cls
+
+
+def _find_model_class(vllm_config: VllmConfig) -> type[Model]:
+    override = backend_settings(vllm_config).model
     if override:
         return _load(override)
     archs = vllm_config.model_config.architectures
