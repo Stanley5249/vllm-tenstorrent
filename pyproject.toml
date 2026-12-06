@@ -13,7 +13,7 @@ license-files = ["LICENSE-APACHE", "LICENSE-MIT"]
 dependencies = [
   "numpy>=1.26.4,<2",
   "pydantic>=2.14.4,<3",
-  "torch>=2.14.0,<3",
+  "torch>=2.14.0,<2.15",
   "ttnn",
   "vllm",
   "xgrammar>=0.2.9,<0.3",
@@ -55,7 +55,7 @@ VLLM_REQUIRE_RUST_FRONTEND = "1"
 vllm-tenstorrent = { path = ".", editable = true }
 # The CPU build from PyTorch's index: PyPI's Linux torch is the CUDA build.
 # vLLM's main branch builds against 2.14.
-torch = { version = ">=2.14.0,<3", index = "https://download.pytorch.org/whl/cpu" }
+torch = { version = ">=2.14.0,<2.15", index = "https://download.pytorch.org/whl/cpu" }
 # vLLM's model registry imports upstream's Gemma 4 module, which needs it.
 torchvision = { version = ">=0.29.0,<0.30", index = "https://download.pytorch.org/whl/cpu" }
 ttnn = { url = "https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.2/ttnn-0.83.0%2Bconda.2-cp312-cp312-linux_x86_64.whl" }
