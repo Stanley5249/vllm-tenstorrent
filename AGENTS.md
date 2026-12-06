@@ -15,3 +15,6 @@ Each setting has one owner:
 
 Use Pydantic for parsing, validation, and defaults. Declare every third-party package this code imports in `[project.dependencies]`.
 
+## Upstream reuse
+
+Prefer vLLM's and xgrammar's helpers over local copies, such as `xgrammar.apply_token_bitmask_inplace` for grammar masks. Keep a compatibility shim small, and note the upstream change that lets it go.

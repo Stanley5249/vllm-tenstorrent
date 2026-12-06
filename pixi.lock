@@ -705,6 +705,7 @@ packages:
   - torch>=2.14.0,<3
   - ttnn
   - vllm
+  - xgrammar>=0.2.9,<0.3
   requires_python: '>=3.12,<3.13'
 - pypi: direct+https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.2/ttnn-0.83.0%2Bconda.2-cp312-cp312-linux_x86_64.whl
   name: ttnn

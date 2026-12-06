@@ -19,3 +19,15 @@ def test_ranks_count_exact_ties_but_not_near_ties() -> None:
     assert logprobs is not None
     assert logprobs.sampled_token_ranks.tolist() == [2, 1]
     assert np.array_equal(logprobs.logprob_token_ids[:, 0], [3, 3])
+
+
+def test_grammar_masks_only_its_rows() -> None:
+    logits = torch.zeros((2, 64))
+    logits[:, 5] = 1  # the best token, which the grammar forbids in row 0
+    mask = np.zeros(2, dtype=np.int32)
+    mask[0] = 1 << 9  # row 0 may only emit token 9
+    row = sampler.row_params(SamplingParams(temperature=0), 1, 64, 0)
+    tokens, _ = sampler.sample(
+        logits, [row, row], [torch.tensor([1])] * 2, [mask, None]
+    )
+    assert tokens.tolist() == [9, 5]

@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import numpy.typing as npt
 import torch
+import xgrammar as xgr
 from vllm.sampling_params import SamplingParams
 from vllm.v1.outputs import LogprobsLists
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
@@ -110,12 +111,16 @@ def sample(
     As upstream, the grammar masks the logits before the raw logprobs.
     """
     vocab = logits.shape[1]
-    ids = torch.arange(vocab)
-    for i, mask in enumerate(bitmasks):
-        if mask is not None:
-            words = torch.from_numpy(mask.astype(np.int64))
-            allowed = ((words[ids // 32] >> (ids % 32)) & 1).bool()
-            logits[i].masked_fill_(~allowed, -torch.inf)
+    masked = [(i, mask) for i, mask in enumerate(bitmasks) if mask is not None]
+    if masked:
+        # Rows without a grammar keep an all-ones mask, and indices skips them.
+        packed = torch.full((len(rows), len(masked[0][1])), -1, dtype=torch.int32)
+        for i, mask in masked:
+            packed[i] = torch.from_numpy(mask)
+        indices = [i for i, _ in masked]
+        xgr.apply_token_bitmask_inplace(
+            logits, packed, vocab_size=vocab, indices=indices
+        )
     raw = logits.clone() if any(r.num_logprobs >= 0 for r in rows) else None
     for i, (row, history) in enumerate(zip(rows, histories, strict=True)):
         _process(logits[i], row, history, vocab)

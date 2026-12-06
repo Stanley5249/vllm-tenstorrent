@@ -8,13 +8,15 @@ license = "MIT OR Apache-2.0"
 license-files = ["LICENSE-APACHE", "LICENSE-MIT"]
 # The workspace below, and every consumer, picks the builds. vLLM must be an
 # `empty` target build of a revision with Model Runner V2 and the Rust
-# frontend; torch the CPU build; ttnn a wheel of the matching tt-metal.
+# frontend; torch the CPU build; ttnn a wheel of the matching tt-metal. vLLM
+# pins xgrammar exactly, so its range only names the API this package uses.
 dependencies = [
   "numpy>=1.26.4,<2",
   "pydantic>=2.14.4,<3",
   "torch>=2.14.0,<3",
   "ttnn",
   "vllm",
+  "xgrammar>=0.2.9,<0.3",
 ]
 
 # vLLM picks this platform when the plugin is the only one that activates.
