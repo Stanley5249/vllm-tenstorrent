@@ -1,6 +1,8 @@
 """Multi-turn agentic serving benchmark against an OpenAI-compatible server.
 
     pixi run python scripts/bench_agentic.py --label new --clients 1 --conversations 4
+    pixi run python scripts/bench_agentic.py --label qwen4 --model qwen4 \
+        --tokenizer Qwen/Qwen4-35B-A3B --trust-remote-code
 
 Every conversation starts with the same system prompt, standing in for an
 agent's instructions and tool definitions, then alternates user or tool-result
@@ -109,9 +111,22 @@ async def conversation(
 
 
 async def run(args: argparse.Namespace) -> list[dict[str, Any]]:
-    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer)
+    tokenizer = AutoTokenizer.from_pretrained(
+        args.tokenizer, trust_remote_code=args.trust_remote_code
+    )
     pieces: dict[str, int] = tokenizer.get_vocab()  # pyrefly: ignore[missing-attribute]
-    vocab = [w for w in pieces if w.startswith("▁") and w[1:].isalpha()]
+    # SentencePiece uses ▁ for a leading space. Byte-level BPE uses Ġ and
+    # byte-escapes non-ASCII text, so only its ASCII spellings are plain words.
+    vocab = [
+        w
+        for w in pieces
+        if w[1:].isalpha()
+        and (w.startswith("▁") or (w.startswith("Ġ") and w[1:].isascii()))
+    ]
+    if not vocab:
+        raise ValueError(
+            f"No space-prefixed words found in tokenizer {args.tokenizer!r}"
+        )
     WORDS.extend(sorted(w[1:].lower() for w in vocab)[:5000])
     system = make_text(random.Random(args.seed), args.system_tokens)
     url = args.base_url.rstrip("/") + "/v1/chat/completions"
@@ -161,6 +176,7 @@ def main() -> None:
     p.add_argument(
         "--tokenizer", default="google/gemma-4-26B-A4B-it-qat-q4_0-unquantized"
     )
+    p.add_argument("--trust-remote-code", action="store_true")
     p.add_argument("--clients", type=int, default=1)
     p.add_argument("--conversations", type=int, default=4)
     p.add_argument("--turns", type=int, default=8)

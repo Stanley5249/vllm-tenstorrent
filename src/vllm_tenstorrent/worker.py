@@ -9,7 +9,7 @@ from vllm.tasks import SupportedTask
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
-from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
+from vllm.v1.outputs import AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOutput
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 from vllm_tenstorrent import device, scheduler
@@ -53,6 +53,10 @@ class TTWorker(WorkerBase):
             raise ValueError("dummy weights are not supported")
         try:
             self.model = self.model_cls.load(self.vllm_config, self.mesh)
+            if self.vllm_config.speculative_config is not None and not callable(
+                getattr(self.model, "execute_speculative", None)
+            ):
+                raise ValueError("the model does not support speculative decoding")
             self.runner = Runner(self.vllm_config, self.model)
         except:
             # EngineCore's cleanup guard starts after the executor exists.
@@ -113,6 +117,9 @@ class TTWorker(WorkerBase):
         self, grammar_output: GrammarOutput | None
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         return self._runner().sample(grammar_output)
+
+    def take_draft_token_ids(self) -> DraftTokenIds | None:
+        return self._runner().take_draft_token_ids()
 
     def update_max_model_len(self, max_model_len: int) -> None:
         self.model_config.max_model_len = max_model_len

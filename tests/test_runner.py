@@ -121,3 +121,44 @@ def test_resolved_outputs_are_not_kept_alive_by_later_steps() -> None:
         previous = current
     gc.collect()
     assert first() is None
+
+
+def test_speculative_acceptance_and_rejection_keep_request_history() -> None:
+    from vllm_tenstorrent.model import Batch, SpecStepOutput
+
+    cfg = config(max_num_seqs=1)
+    cfg.speculative_config = SimpleNamespace(num_speculative_tokens=1)  # type: ignore[assignment]
+
+    class SpecModel(FakeModel):
+        def execute_speculative(
+            self, batch: Batch, drafts: list[list[int]]
+        ) -> SpecStepOutput:
+            known = batch.tokens[0].tolist()
+            if not drafts[0]:
+                assert known == list(range(10, 18))
+                return SpecStepOutput([[18]], [[19]])
+            if drafts[0] == [19]:
+                assert known[-2:] == [18, 19]
+                return SpecStepOutput([[19, 20]], [[21]])
+            assert known[-3:] == [19, 20, 21]
+            return SpecStepOutput([[22]], [[23]])
+
+    runner = Runner(cfg, SpecModel(cfg))
+    runner.execute(step([new("a", list(range(10, 18)), 1)]))
+    assert runner.sample(None).get_output().sampled_token_ids == [[18]]
+    drafts = runner.take_draft_token_ids()
+    assert drafts is not None
+    assert drafts.draft_token_ids == [[19]]
+    assert runner.take_draft_token_ids() is None
+
+    for computed, draft, expected in [(8, 19, [19, 20]), (10, 21, [22])]:
+        out = decode("a", computed)
+        out.num_scheduled_tokens["a"] = 2
+        out.total_num_scheduled_tokens = 2
+        out.scheduled_spec_decode_tokens["a"] = [draft]
+        runner.execute(out)
+        assert runner.sample(None).get_output().sampled_token_ids == [expected]
+    assert runner.requests["a"].tokens[:12].tolist() == [*range(10, 21), 22]
+    drafts = runner.take_draft_token_ids()
+    assert drafts is not None
+    assert drafts.draft_token_ids == [[23]]

@@ -89,6 +89,13 @@ class _GridSplit(Scheduler):
                 reason = "only sampling requests are supported"
             else:
                 reason = sampler.unsupported(params)
+                if reason is None and self.vllm_config.speculative_config is not None:
+                    row = sampler.row_params(params, request.num_prompt_tokens, 1, 0)
+                    if not row.greedy or sampler.needs_host(row, 1):
+                        reason = (
+                            "MTP supports only greedy sampling without "
+                            "logit modifiers or logprobs"
+                        )
         if reason is None:
             super().add_request(request)
             return

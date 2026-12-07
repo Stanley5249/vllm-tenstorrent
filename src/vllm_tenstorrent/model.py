@@ -128,6 +128,18 @@ class StepOutput:
     device_tokens: Callable[[], torch.Tensor] | None = None
 
 
+@dataclass
+class SpecStepOutput:
+    """Greedy accepted drafts and target token, and next drafts, per row.
+
+    Unsampled rows return empty lists. The model commits only the accepted
+    prefix to its recurrent and KV state before preparing the next draft.
+    """
+
+    sampled_tokens: list[list[int]]
+    draft_tokens: list[list[int]]
+
+
 class Model(Protocol):
     """A model the runner drives, one instance per worker."""
 

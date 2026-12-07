@@ -16,6 +16,7 @@ import random
 from collections.abc import Callable  # noqa: TC003 - a dataclass field type
 from dataclasses import dataclass
 from functools import partial
+from typing import override
 
 import numpy as np
 import numpy.typing as npt
@@ -26,13 +27,20 @@ from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     AsyncModelRunnerOutput,
+    DraftTokenIds,
     KVConnectorOutput,
     LogprobsLists,
     ModelRunnerOutput,
 )
 
 from vllm_tenstorrent import sampler
-from vllm_tenstorrent.model import Batch, DeviceSampling, Model, StepOutput
+from vllm_tenstorrent.model import (
+    Batch,
+    DeviceSampling,
+    Model,
+    SpecStepOutput,
+    StepOutput,
+)
 
 logger = init_logger(__name__)
 
@@ -116,6 +124,17 @@ class AsyncOutput(AsyncModelRunnerOutput):
         return None
 
 
+class SpecAsyncOutput(AsyncOutput):
+    """An already-resolved speculative step with the normal output interface."""
+
+    def __init__(self, output: ModelRunnerOutput) -> None:
+        self.resolved_output = output
+
+    @override
+    def resolve(self) -> ModelRunnerOutput:
+        return self.resolved_output
+
+
 class Runner:
     def __init__(self, vllm_config: VllmConfig, model: Model) -> None:
         self.model = model
@@ -125,6 +144,9 @@ class Runner:
         self.requests: dict[str, Request] = {}
         self.free_slots = list(range(self.max_num_reqs - 1, -1, -1))
         self.step: _Step | None = None
+        self.speculative = getattr(vllm_config, "speculative_config", None) is not None
+        self.spec_output: ModelRunnerOutput | None = None
+        self.drafts: DraftTokenIds | None = None
 
     # -- request state -----------------------------------------------------
 
@@ -168,6 +190,8 @@ class Runner:
     def _remove(self, req_id: str) -> None:
         req = self.requests.pop(req_id, None)
         if req is not None:
+            if release := getattr(self.model, "release_slot", None):
+                release(req.slot)
             self.free_slots.append(req.slot)
 
     # -- execution ---------------------------------------------------------
@@ -179,14 +203,76 @@ class Runner:
         # Rows by slot: a request keeps its place among the rows that stay.
         req_ids = sorted(out.num_scheduled_tokens, key=lambda r: self.requests[r].slot)
         reqs = [self.requests[r] for r in req_ids]
+        if self.speculative:
+            return self._execute_speculative(out, req_ids, reqs)
         batch = self._batch(reqs, [out.num_scheduled_tokens[r] for r in req_ids])
         self.step = _Step(req_ids, reqs, batch, self.model.execute(batch))
         return None
 
-    def _batch(self, reqs: list[Request], scheduled: list[int]) -> Batch:
+    def _execute_speculative(  # noqa: C901 - validate the whole model result before returning it
+        self, out: SchedulerOutput, req_ids: list[str], reqs: list[Request]
+    ) -> None:
+        drafts = [out.scheduled_spec_decode_tokens.get(r, []) for r in req_ids]
+        for req, draft in zip(reqs, drafts, strict=True):
+            end = req.num_tokens + len(draft)
+            if end > len(req.tokens):
+                raise RuntimeError("draft tokens exceed the model context")
+            req.tokens[req.num_tokens : end] = torch.tensor(draft, dtype=torch.int32)
+        batch = self._batch(
+            reqs, [out.num_scheduled_tokens[r] for r in req_ids], drafts
+        )
+        execute = getattr(self.model, "execute_speculative", None)
+        if execute is None:
+            raise RuntimeError("the model does not support speculative decoding")
+        result: SpecStepOutput = execute(batch, drafts)
+        if len(result.sampled_tokens) != len(reqs) or len(result.draft_tokens) != len(
+            reqs
+        ):
+            raise RuntimeError(
+                "the model returned the wrong number of speculative rows"
+            )
+        for i, (req, draft, tokens, next_draft) in enumerate(
+            zip(reqs, drafts, result.sampled_tokens, result.draft_tokens, strict=True)
+        ):
+            if not batch.sample[i]:
+                if tokens or next_draft:
+                    raise RuntimeError("an unsampled row returned speculative tokens")
+                continue
+            if (
+                not tokens
+                or len(tokens) > len(draft) + 1
+                or tokens[:-1] != draft[: len(tokens) - 1]
+            ):
+                raise RuntimeError("invalid speculative verification result")
+            if len(next_draft) > 1:
+                raise RuntimeError("the model returned more than one draft token")
+            end = req.num_tokens + len(tokens)
+            if end > len(req.tokens):
+                raise RuntimeError("sampled tokens exceed the model context")
+            req.tokens[req.num_tokens : end] = torch.tensor(tokens, dtype=torch.int32)
+            req.num_tokens = end
+        self.spec_output = ModelRunnerOutput(
+            req_ids=req_ids, sampled_token_ids=result.sampled_tokens
+        )
+        self.drafts = DraftTokenIds(
+            req_ids=req_ids, draft_token_ids=result.draft_tokens
+        )
+
+    def take_draft_token_ids(self) -> DraftTokenIds | None:
+        drafts, self.drafts = self.drafts, None
+        return drafts
+
+    def _batch(
+        self,
+        reqs: list[Request],
+        scheduled: list[int],
+        drafts: list[list[int]] | None = None,
+    ) -> Batch:
         starts = np.array([r.num_computed for r in reqs], dtype=np.int32)
         ends = starts + np.array(scheduled, dtype=np.int32)
         known = np.array([r.num_tokens for r in reqs], dtype=np.int32)
+        if drafts is not None:
+            known += np.array([len(d) for d in drafts], dtype=np.int32)
         if np.any(ends > known):
             raise RuntimeError("a step reaches past the request's known tokens")
         pending: list[Callable[[], int] | None] = []
@@ -227,6 +313,8 @@ class Runner:
         )
 
     def sample(self, grammar: GrammarOutput | None) -> AsyncOutput:
+        if self.speculative:
+            return self._sample_speculative(grammar)
         step, self.step = self.step, None
         if step is None:
             raise RuntimeError("sample_tokens without a submitted step")
@@ -256,6 +344,16 @@ class Runner:
             req.pending = (output, i)
             req.num_tokens += 1
         return output
+
+    def _sample_speculative(self, grammar: GrammarOutput | None) -> AsyncOutput:
+        if grammar is not None:
+            raise RuntimeError(
+                "structured output is not supported with speculative decoding"
+            )
+        result, self.spec_output = self.spec_output, None
+        if result is None:
+            raise RuntimeError("sample_tokens without a submitted step")
+        return SpecAsyncOutput(result)
 
     def _sample_host(
         self,
