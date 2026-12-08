@@ -28,6 +28,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import RequestStatus
 
 from vllm_tenstorrent import sampler
+from vllm_tenstorrent.model import resolve_model_class
 
 if TYPE_CHECKING:
     from vllm.v1.request import Request
@@ -59,6 +60,15 @@ class _GridSplit(Scheduler):
     def __init__(self, *args: object, **kwargs: object) -> None:
         super().__init__(*args, **kwargs)  # pyrefly: ignore[bad-argument-type]
         self.grid = check_config(self.kv_cache_config, self.scheduler_config)
+        # A speculative model without `finish_speculative` verifies every row
+        # itself, so it serves only the rows it samples on the device.
+        spec = self.vllm_config.speculative_config
+        drafts = spec.num_speculative_tokens if spec is not None else 0
+        model = resolve_model_class(self.vllm_config) if drafts else None
+        self.device_top_k = sampler.device_top_k(model, drafts)
+        self.host_drafts_unsupported = bool(drafts) and not hasattr(
+            model, "finish_speculative"
+        )
         self.need_mamba_block_aligned_split = self.grid > 1
 
     @override
@@ -89,12 +99,16 @@ class _GridSplit(Scheduler):
                 reason = "only sampling requests are supported"
             else:
                 reason = sampler.unsupported(params)
-                if reason is None and self.vllm_config.speculative_config is not None:
-                    row = sampler.row_params(params, request.num_prompt_tokens, 1, 0)
-                    if not row.greedy or sampler.needs_host(row, 1):
+                if reason is None and self.host_drafts_unsupported:
+                    vocab = self.vllm_config.model_config.get_vocab_size()
+                    row = sampler.row_params(
+                        params, request.num_prompt_tokens, vocab, 0
+                    )
+                    if sampler.needs_host(row, self.device_top_k):
                         reason = (
-                            "MTP supports only greedy sampling without "
-                            "logit modifiers or logprobs"
+                            "MTP samples only greedy or top-k up to "
+                            f"{self.device_top_k}, without logit modifiers, "
+                            "logprobs or structured output"
                         )
         if reason is None:
             super().add_request(request)

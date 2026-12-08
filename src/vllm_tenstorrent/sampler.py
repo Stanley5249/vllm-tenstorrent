@@ -75,6 +75,16 @@ def generator(seed: int, position: int) -> torch.Generator:
     return torch.Generator().manual_seed(int.from_bytes(digest, "little") >> 1)
 
 
+def device_top_k(model: object, drafts: int) -> int:
+    """The largest top-k a model samples itself.
+
+    That is its `max_device_top_k`, and with drafts at least 1: a speculative
+    model always verifies greedy rows itself.
+    """
+    top_k = getattr(model, "max_device_top_k", 0)
+    return max(top_k, 1) if drafts else top_k
+
+
 def needs_host(row: RowParams, max_device_top_k: int) -> bool:
     """Whether every token of the request must be sampled on the host."""
     p = row.params

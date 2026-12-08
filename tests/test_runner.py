@@ -208,3 +208,35 @@ def test_sampled_rows_are_verified_on_the_host() -> None:
     drafts = runner.take_draft_token_ids()
     assert drafts is not None
     assert drafts.draft_token_ids == [[31]]
+
+
+def test_a_speculative_model_samples_rows_within_its_top_k() -> None:
+    import dataclasses
+
+    from vllm_tenstorrent.model import Batch, SpecStepOutput
+
+    cfg = config(max_num_seqs=1)
+    cfg.speculative_config = SimpleNamespace(num_speculative_tokens=1)  # type: ignore[assignment]
+    seen: list[tuple[bool, int]] = []
+
+    class SpecModel(FakeModel):
+        max_device_top_k = 64
+
+        def execute_speculative(
+            self, batch: Batch, drafts: list[list[int]]
+        ) -> SpecStepOutput:
+            assert batch.device_sampling is not None
+            assert drafts == [[]]
+            seen.append(
+                (bool(batch.host_logits[0]), int(batch.device_sampling.top_k[0]))
+            )
+            return SpecStepOutput([[30]], [[31]])
+
+    runner = Runner(cfg, SpecModel(cfg))
+    sampled = dataclasses.replace(
+        new("a", list(range(10, 18)), 1),
+        sampling_params=SamplingParams(temperature=1.0, top_k=20, max_tokens=8),
+    )
+    runner.execute(step([sampled]))
+    assert runner.sample(None).get_output().sampled_token_ids == [[30]]
+    assert seen == [(False, 20)]

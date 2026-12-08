@@ -41,6 +41,7 @@ from vllm_tenstorrent.model import (
     SpecStepOutput,
     StepOutput,
 )
+from vllm_tenstorrent.sampler import device_top_k
 
 logger = init_logger(__name__)
 
@@ -146,8 +147,7 @@ class Runner:
         self.step: _Step | None = None
         spec = getattr(vllm_config, "speculative_config", None)
         self.max_drafts = spec.num_speculative_tokens if spec else 0
-        # A model verifies drafts on the device greedily; other rows return logits.
-        self.device_top_k = 1 if self.max_drafts else model.max_device_top_k
+        self.device_top_k = device_top_k(model, self.max_drafts)
         self.spec_step: tuple[_Step, list[list[int]], SpecStepOutput] | None = None
         self.drafts: DraftTokenIds | None = None
 
