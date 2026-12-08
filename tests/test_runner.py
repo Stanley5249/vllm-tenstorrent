@@ -162,3 +162,49 @@ def test_speculative_acceptance_and_rejection_keep_request_history() -> None:
     drafts = runner.take_draft_token_ids()
     assert drafts is not None
     assert drafts.draft_token_ids == [[23]]
+
+
+def test_sampled_rows_are_verified_on_the_host() -> None:
+    import dataclasses
+
+    import torch
+
+    from vllm_tenstorrent.model import Batch, SpecStepOutput
+
+    cfg = config(max_num_seqs=1)
+    cfg.speculative_config = SimpleNamespace(num_speculative_tokens=1)  # type: ignore[assignment]
+    finished: list[tuple[list[int], list[list[int]]]] = []
+
+    class SpecModel(FakeModel):
+        def execute_speculative(
+            self, batch: Batch, drafts: list[list[int]]
+        ) -> SpecStepOutput:
+            assert batch.host_logits[0]
+            logits = torch.full((len(drafts[0]) + 1, VOCAB), -100.0)
+            for i, token in enumerate([*drafts[0], 30]):
+                logits[i, token] = 100.0  # the target is sure of each draft
+            return SpecStepOutput([[]], [[]], [0], [logits])
+
+        def finish_speculative(
+            self, rows: list[int], tokens: list[list[int]]
+        ) -> list[list[int]]:
+            finished.append((rows, tokens))
+            return [[31]]
+
+    runner = Runner(cfg, SpecModel(cfg))
+    sampled = dataclasses.replace(
+        new("a", list(range(10, 18)), 1),
+        sampling_params=SamplingParams(temperature=1.0, seed=3, max_tokens=8),
+    )
+    runner.execute(step([sampled]))
+    assert runner.sample(None).get_output().sampled_token_ids == [[30]]
+    out = decode("a", 8)
+    out.num_scheduled_tokens["a"] = 2
+    out.total_num_scheduled_tokens = 2
+    out.scheduled_spec_decode_tokens["a"] = [31]
+    runner.execute(out)
+    assert runner.sample(None).get_output().sampled_token_ids == [[31, 30]]
+    assert finished == [([0], [[30]]), ([0], [[31, 30]])]
+    drafts = runner.take_draft_token_ids()
+    assert drafts is not None
+    assert drafts.draft_token_ids == [[31]]

@@ -29,6 +29,8 @@ vllm-tenstorrent is a vLLM platform plugin. vLLM keeps the frontend, the schedul
 
 A CPU build of vLLM (d865a2) would provide that sampler, and its probabilities matched `sampler.py` on all nine sampling cases we compared. We kept `sampler.py` for three reasons. The CPU build takes 9.4 minutes instead of 2.5 and installs 229 MB instead of 152 MB, plus the intel-openmp, numba and torchcodec dependencies. With `VLLM_TARGET_DEVICE=cpu` at runtime, vLLM picks `CpuPlatform` over this plugin, so the comparison left the variable unset and loaded the CPU kernels by hand. And upstream's sampler expects the CPU runner's input batch and request state, which have no device-sampling path. `sampler.py` follows upstream where they differed: the grammar masks the logits before the raw logprobs, and a token's rank counts ties on the logits.
 
+**Speculative decoding with a model's own drafter.** With `--speculative-config`, the model drafts tokens (Qwen4's MTP layer) and the runner passes them back as the next step's `scheduled_spec_decode_tokens`. A greedy request without other sampling options is verified on the device: the model returns the accepted tokens and the next drafts. Every other request returns the target's logits of its verified positions, and `sample_tokens` verifies them on the host with the grammar masks vLLM computed for each position. The drafts are the drafter's argmax, a deterministic proposal, so draft d at position i is accepted with probability p_i(d), and a rejection draws from p_i without d; the tokens are distributed as sampling from the target alone. The runner then calls `finish_speculative`, so the model commits the accepted tokens and drafts from the sampled one. Logprobs, penalties and grammars work as without drafts.
+
 **The model owns the device; the worker owns the mesh.** `Model.mesh_spec` says which mesh, fabric, trace region and L1 size the model needs. The worker opens the mesh before `load` and closes it after `close`, so the fabric is reset even when the model fails.
 
 **No Rust in this package.** The Rust frontend is upstream's and needs no changes. The runner's per-step work is small Python next to millisecond device steps; move it to Rust only if a profile says so.
@@ -42,7 +44,7 @@ A prebuilt wheel works too: `uv build --wheel` of the same revision gives a 40 M
 ## Limitations
 
 - One device worker: no tensor, pipeline or data parallel across vLLM workers. A model may still use a multi-chip mesh.
-- No speculative decoding, LoRA, pooling models, multimodal inputs, prompt embeddings, `prompt_logprobs` or `bad_words`. A multimodal checkpoint such as Gemma 4 needs `--language-model-only`.
+- No LoRA, pooling models, multimodal inputs, prompt embeddings, `prompt_logprobs` or `bad_words`. A multimodal checkpoint such as Gemma 4 needs `--language-model-only`.
 - The Python frontend refuses an unsupported request through `TTPlatform.validate_request`. The Rust frontend does not call it, so the scheduler refuses the request instead with a validation error, which the Rust frontend returns as an invalid request. That path borrows upstream's handling of grammars that fail to compile.
 - `tool_choice="required"` and named tools are not enforced for Gemma 4, because vLLM sets no structural tag for its tool format (vllm-project/vllm#53363). `auto` works.
 - `min_tokens`, penalties, logprobs and grammars move a request to the host sampler.

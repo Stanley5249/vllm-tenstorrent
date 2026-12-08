@@ -13,7 +13,7 @@ startup, so an unknown key fails before the mesh opens.
 """
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib.metadata import entry_points
 from typing import Any, ClassVar, Protocol, Self
 
@@ -130,14 +130,21 @@ class StepOutput:
 
 @dataclass
 class SpecStepOutput:
-    """Greedy accepted drafts and target token, and next drafts, per row.
+    """What a speculative step produced, per row in batch order.
 
-    Unsampled rows return empty lists. The model commits only the accepted
-    prefix to its recurrent and KV state before preparing the next draft.
+    A row the model verified itself has its accepted drafts and target token in
+    `sampled_tokens` and its next drafts in `draft_tokens`; it commits only the
+    accepted prefix before drafting. A row in `logit_rows`, which includes every
+    `host_logits` row, instead has empty lists and the target's logits of its
+    verified positions in `logits`: float32 [drafts + 1, vocab] per logit row, in
+    `logit_rows` order. The runner samples them and passes the tokens to
+    `finish_speculative`. Unsampled rows have empty lists.
     """
 
     sampled_tokens: list[list[int]]
     draft_tokens: list[list[int]]
+    logit_rows: list[int] = field(default_factory=list)
+    logits: list[torch.Tensor] = field(default_factory=list)
 
 
 class Model(Protocol):
@@ -179,6 +186,16 @@ class Model(Protocol):
     def execute(self, batch: Batch) -> StepOutput:
         """Run one step. May return before device-sampled tokens are ready."""
         ...
+
+    # With speculative decoding, steps go through these two instead:
+    #
+    # execute_speculative(batch, drafts: list[list[int]]) -> SpecStepOutput runs a
+    # step whose row i verifies `drafts[i]`, the tokens after `starts[i]`.
+    #
+    # finish_speculative(rows: list[int], tokens: list[list[int]]) -> list[list[int]]
+    # commits the tokens the runner sampled for the logit rows of the last
+    # speculative step, the accepted drafts and one more token, and returns each
+    # row's next drafts.
 
     def close(self) -> None:
         """Release traces and buffers before the mesh closes."""

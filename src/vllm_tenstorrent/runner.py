@@ -146,7 +146,9 @@ class Runner:
         self.step: _Step | None = None
         spec = getattr(vllm_config, "speculative_config", None)
         self.max_drafts = spec.num_speculative_tokens if spec else 0
-        self.spec_output: ModelRunnerOutput | None = None
+        # A model verifies drafts on the device greedily; other rows return logits.
+        self.device_top_k = 1 if self.max_drafts else model.max_device_top_k
+        self.spec_step: tuple[_Step, list[list[int]], SpecStepOutput] | None = None
         self.drafts: DraftTokenIds | None = None
 
     # -- request state -----------------------------------------------------
@@ -173,7 +175,7 @@ class Runner:
                 num_computed=new.num_computed_tokens,
                 block_ids=[list(ids) for ids in new.block_ids],
                 sampling=row,
-                host_sampled=sampler.needs_host(row, self.model.max_device_top_k),
+                host_sampled=sampler.needs_host(row, self.device_top_k),
             )
         cached = out.scheduled_cached_reqs
         for req_id, computed, new_blocks in zip(
@@ -210,7 +212,7 @@ class Runner:
         self.step = _Step(req_ids, reqs, batch, self.model.execute(batch))
         return None
 
-    def _execute_speculative(  # noqa: C901 - validate the whole model result before returning it
+    def _execute_speculative(
         self, out: SchedulerOutput, req_ids: list[str], reqs: list[Request]
     ) -> None:
         drafts = [out.scheduled_spec_decode_tokens.get(r, []) for r in req_ids]
@@ -226,37 +228,21 @@ class Runner:
         if execute is None:
             raise RuntimeError("the model does not support speculative decoding")
         result: SpecStepOutput = execute(batch, drafts)
-        if len(result.sampled_tokens) != len(reqs) or len(result.draft_tokens) != len(
-            reqs
-        ):
+        rows = len(reqs)
+        if len(result.sampled_tokens) != rows or len(result.draft_tokens) != rows:
             raise RuntimeError(
                 "the model returned the wrong number of speculative rows"
             )
-        for i, (req, draft, tokens, next_draft) in enumerate(
-            zip(reqs, drafts, result.sampled_tokens, result.draft_tokens, strict=True)
-        ):
-            if not batch.sample[i]:
-                if tokens or next_draft:
-                    raise RuntimeError("an unsampled row returned speculative tokens")
-                continue
-            if (
-                not tokens
-                or len(tokens) > len(draft) + 1
-                or tokens[:-1] != draft[: len(tokens) - 1]
-            ):
-                raise RuntimeError("invalid speculative verification result")
-            if len(next_draft) > self.max_drafts:
-                raise RuntimeError("the model exceeded the configured draft length")
-            end = req.num_tokens + len(tokens)
-            if end > len(req.tokens):
-                raise RuntimeError("sampled tokens exceed the model context")
-            req.tokens[req.num_tokens : end] = torch.tensor(tokens, dtype=torch.int32)
-            req.num_tokens = end
-        self.spec_output = ModelRunnerOutput(
-            req_ids=req_ids, sampled_token_ids=result.sampled_tokens
-        )
-        self.drafts = DraftTokenIds(
-            req_ids=req_ids, draft_token_ids=result.draft_tokens
+        logit_rows = set(result.logit_rows)
+        if not set(np.flatnonzero(batch.host_logits).tolist()) <= logit_rows:
+            raise RuntimeError("the model returned no logits for a host-sampled row")
+        for i, logits in zip(result.logit_rows, result.logits, strict=True):
+            if not batch.sample[i] or logits.shape != (len(drafts[i]) + 1, self.vocab):
+                raise RuntimeError("the model's logits do not match its logit rows")
+        self.spec_step = (
+            _Step(req_ids, reqs, batch, StepOutput([], None)),
+            drafts,
+            result,
         )
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
@@ -347,14 +333,83 @@ class Runner:
         return output
 
     def _sample_speculative(self, grammar: GrammarOutput | None) -> AsyncOutput:
-        if grammar is not None:
-            raise RuntimeError(
-                "structured output is not supported with speculative decoding"
-            )
-        result, self.spec_output = self.spec_output, None
-        if result is None:
+        pending, self.spec_step = self.spec_step, None
+        if pending is None:
             raise RuntimeError("sample_tokens without a submitted step")
-        return SpecAsyncOutput(result)
+        step, drafts, result = pending
+        tokens, next_drafts = list(result.sampled_tokens), list(result.draft_tokens)
+        logprobs: dict[int, LogprobsLists] = {}
+        if result.logit_rows:
+            logprobs = self._verify_on_host(step, drafts, result, grammar, tokens)
+            finish = self.model.finish_speculative  # pyrefly: ignore [missing-attribute]
+            done = finish(result.logit_rows, [tokens[i] for i in result.logit_rows])
+            for i, nxt in zip(result.logit_rows, done, strict=True):
+                next_drafts[i] = nxt
+        self._commit_speculative(step, drafts, tokens, next_drafts)
+        self.drafts = DraftTokenIds(req_ids=step.req_ids, draft_token_ids=next_drafts)
+        output = ModelRunnerOutput(
+            req_ids=step.req_ids,
+            sampled_token_ids=tokens,
+            logprobs=_spec_logprobs(tokens, logprobs),
+        )
+        return SpecAsyncOutput(output)
+
+    def _verify_on_host(
+        self,
+        step: _Step,
+        drafts: list[list[int]],
+        result: SpecStepOutput,
+        grammar: GrammarOutput | None,
+        tokens: list[list[int]],
+    ) -> dict[int, LogprobsLists]:
+        """Sample the logit rows into `tokens`; returns the logprobs rows ask for."""
+        stride = self.max_drafts + 1  # vLLM's grammar rows per request
+        masks: dict[str, npt.NDArray[np.int32]] = {}
+        if grammar is not None:
+            for j, req_id in enumerate(grammar.structured_output_request_ids):
+                masks[req_id] = grammar.grammar_bitmask[j * stride : (j + 1) * stride]
+        logprobs: dict[int, LogprobsLists] = {}
+        for i, logits in zip(result.logit_rows, result.logits, strict=True):
+            req = step.reqs[i]
+            mask = masks.get(step.req_ids[i])
+            tokens[i], row_logprobs = sampler.verify(
+                logits,
+                drafts[i],
+                req.sampling,
+                req.tokens[: req.num_tokens],
+                [None] * stride if mask is None else list(mask),
+            )
+            if row_logprobs is not None:
+                logprobs[i] = row_logprobs
+        return logprobs
+
+    def _commit_speculative(
+        self,
+        step: _Step,
+        drafts: list[list[int]],
+        tokens: list[list[int]],
+        next_drafts: list[list[int]],
+    ) -> None:
+        """Check every row's result and append its tokens to the request."""
+        for i, (req, draft) in enumerate(zip(step.reqs, drafts, strict=True)):
+            got, nxt = tokens[i], next_drafts[i]
+            if not step.batch.sample[i]:
+                if got or nxt:
+                    raise RuntimeError("an unsampled row returned speculative tokens")
+                continue
+            if (
+                not got
+                or len(got) > len(draft) + 1
+                or got[:-1] != draft[: len(got) - 1]
+            ):
+                raise RuntimeError("invalid speculative verification result")
+            if len(nxt) > self.max_drafts:
+                raise RuntimeError("the model exceeded the configured draft length")
+            end = req.num_tokens + len(got)
+            if end > len(req.tokens):
+                raise RuntimeError("sampled tokens exceed the model context")
+            req.tokens[req.num_tokens : end] = torch.tensor(got, dtype=torch.int32)
+            req.num_tokens = end
 
     def _sample_host(
         self,
@@ -396,3 +451,31 @@ class Runner:
         values[rows] = row_logprobs.logprobs
         ranks[rows] = row_logprobs.sampled_token_ranks
         return LogprobsLists(ids, values, ranks)
+
+
+def _spec_logprobs(
+    tokens: list[list[int]], rows: dict[int, LogprobsLists]
+) -> LogprobsLists | None:
+    """One logprobs row per generated token, in request order.
+
+    Requests that asked for none get zeros.
+    """
+    if not rows:
+        return None
+    width = max(r.logprobs.shape[1] for r in rows.values())
+    n = sum(len(t) for t in tokens)
+    ids = np.zeros((n, width), dtype=np.int32)
+    values = np.zeros((n, width), dtype=np.float32)
+    ranks = np.zeros(n, dtype=np.int32)
+    cu: list[int] = []
+    at = 0
+    for i, got in enumerate(tokens):
+        cu.append(at)
+        if i in rows:
+            r = rows[i]
+            k = r.logprobs.shape[1]
+            ids[at : at + len(got), :k] = r.logprob_token_ids
+            values[at : at + len(got), :k] = r.logprobs
+            ranks[at : at + len(got)] = r.sampled_token_ranks
+        at += len(got)
+    return LogprobsLists(ids, values, ranks, cu)

@@ -130,19 +130,83 @@ def sample(
         if row.greedy:
             tokens[i] = x.argmax()
             continue
-        x /= row.params.temperature
-        if row.params.min_p > _EPS:
-            probs = x.softmax(-1)
-            x.masked_fill_(probs < row.params.min_p * probs.max(), -torch.inf)
-        k = torch.tensor([row.top_k]) if row.top_k > 0 else None
-        p = torch.tensor([row.params.top_p]) if row.params.top_p < 1 else None
-        x = apply_top_k_top_p_pytorch(x[None], k, p)[0]
-        # Exponential race: argmax(p / q) with q ~ Exp(1) draws from p.
-        draw = generator(row.seed, len(history))
-        q = torch.empty_like(x).exponential_(generator=draw)
-        tokens[i] = (x.softmax(-1) / q).argmax()
+        probs = _probs(x, row)
+        tokens[i] = _draw(probs, generator(row.seed, len(history)))
     logprobs = None if raw is None else _logprobs(raw, tokens, rows)
     return tokens.to(torch.int32), logprobs
+
+
+def verify(
+    logits: torch.Tensor,
+    draft: list[int],
+    row: RowParams,
+    history: torch.Tensor,
+    bitmasks: list[npt.NDArray[np.int32] | None],
+) -> tuple[list[int], LogprobsLists | None]:
+    """Speculative verification of one request: accepted drafts, then one sampled token.
+
+    logits: float32 [len(draft) + 1, vocab], the target's logits after the history and
+    after each draft, modified in place. bitmasks: each position's grammar mask or None.
+    The drafts are a deterministic proposal, so draft d at position i is accepted with
+    probability p_i(d), and a rejection draws from p_i without d: the tokens are
+    distributed as sampling from the target alone. A greedy request accepts the drafts
+    that are the argmax.
+
+    Returns the tokens and, if the request asks for them, each token's raw logprobs.
+    """
+    vocab = logits.shape[1]
+    out: list[int] = []
+    raws = []
+    for i, x in enumerate(logits):
+        mask = bitmasks[i] if i < len(bitmasks) else None
+        if mask is not None:
+            xgr.apply_token_bitmask_inplace(
+                x[None], torch.from_numpy(mask)[None], vocab_size=vocab
+            )
+        if row.num_logprobs >= 0:
+            raws.append(x.clone())
+        seen = torch.cat([history, torch.tensor(out, dtype=history.dtype)])
+        _process(x, row, seen, vocab)
+        proposed = draft[i] if i < len(draft) else None
+        if row.greedy:
+            token = int(x.argmax())
+        else:
+            probs = _probs(x, row)
+            g = generator(row.seed, len(seen))
+            u = float(torch.rand(1, generator=g))
+            if proposed is not None and u < float(probs[proposed]):
+                token = proposed
+            else:
+                if proposed is not None:
+                    probs[proposed] = 0
+                token = _draw(probs, g)
+        out.append(token)
+        if token != proposed:
+            break
+    logprobs = None
+    if raws:
+        logprobs = _logprobs(torch.stack(raws), torch.tensor(out), [row] * len(out))
+    return out, logprobs
+
+
+def _probs(x: torch.Tensor, row: RowParams) -> torch.Tensor:
+    """The sampling distribution: temperature, min-p, top-k and top-p."""
+    x = x / row.params.temperature
+    if row.params.min_p > _EPS:
+        probs = x.softmax(-1)
+        x.masked_fill_(probs < row.params.min_p * probs.max(), -torch.inf)
+    k = torch.tensor([row.top_k]) if row.top_k > 0 else None
+    p = torch.tensor([row.params.top_p]) if row.params.top_p < 1 else None
+    return apply_top_k_top_p_pytorch(x[None], k, p)[0].softmax(-1)
+
+
+def _draw(probs: torch.Tensor, g: torch.Generator) -> int:
+    """A token drawn from probabilities, normalized or not.
+
+    An exponential race: argmax(p / q) with q ~ Exp(1) draws from p.
+    """
+    q = torch.empty_like(probs).exponential_(generator=g)
+    return int((probs / q).argmax())
 
 
 def _process(
