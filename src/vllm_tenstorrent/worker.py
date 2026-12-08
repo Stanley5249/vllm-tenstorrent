@@ -42,6 +42,11 @@ class TTWorker(WorkerBase):
     def init_device(self) -> None:
         self.device = torch.device("cpu")
         set_random_seed(self.model_config.seed)
+        spec = self.vllm_config.speculative_config
+        if spec and spec.num_speculative_tokens > getattr(
+            self.model_cls, "max_drafts", 1
+        ):
+            raise ValueError("the model does not support the requested MTP depth")
         self.mesh_spec = self.model_cls.mesh_spec(self.vllm_config)
         if self.mesh_spec is not None:
             logger.info("Opening a %s mesh", self.mesh_spec.shape)

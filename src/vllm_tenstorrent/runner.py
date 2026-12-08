@@ -144,7 +144,8 @@ class Runner:
         self.requests: dict[str, Request] = {}
         self.free_slots = list(range(self.max_num_reqs - 1, -1, -1))
         self.step: _Step | None = None
-        self.speculative = getattr(vllm_config, "speculative_config", None) is not None
+        spec = getattr(vllm_config, "speculative_config", None)
+        self.max_drafts = spec.num_speculative_tokens if spec else 0
         self.spec_output: ModelRunnerOutput | None = None
         self.drafts: DraftTokenIds | None = None
 
@@ -203,7 +204,7 @@ class Runner:
         # Rows by slot: a request keeps its place among the rows that stay.
         req_ids = sorted(out.num_scheduled_tokens, key=lambda r: self.requests[r].slot)
         reqs = [self.requests[r] for r in req_ids]
-        if self.speculative:
+        if self.max_drafts:
             return self._execute_speculative(out, req_ids, reqs)
         batch = self._batch(reqs, [out.num_scheduled_tokens[r] for r in req_ids])
         self.step = _Step(req_ids, reqs, batch, self.model.execute(batch))
@@ -244,8 +245,8 @@ class Runner:
                 or tokens[:-1] != draft[: len(tokens) - 1]
             ):
                 raise RuntimeError("invalid speculative verification result")
-            if len(next_draft) > 1:
-                raise RuntimeError("the model returned more than one draft token")
+            if len(next_draft) > self.max_drafts:
+                raise RuntimeError("the model exceeded the configured draft length")
             end = req.num_tokens + len(tokens)
             if end > len(req.tokens):
                 raise RuntimeError("sampled tokens exceed the model context")
@@ -313,7 +314,7 @@ class Runner:
         )
 
     def sample(self, grammar: GrammarOutput | None) -> AsyncOutput:
-        if self.speculative:
+        if self.max_drafts:
             return self._sample_speculative(grammar)
         step, self.step = self.step, None
         if step is None:

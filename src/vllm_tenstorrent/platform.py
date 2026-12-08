@@ -139,7 +139,5 @@ def _check_speculative(config: VllmConfig) -> None:
         return
     if spec.method not in ("mtp", "qwen4_exp_mtp"):
         raise ValueError("only MTP speculative decoding is supported")
-    if spec.num_speculative_tokens != 1:
-        raise ValueError("MTP requires exactly one speculative token")
     if config.scheduler_config.async_scheduling is not False:
         raise ValueError("MTP requires --no-async-scheduling")
