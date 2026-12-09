@@ -6,6 +6,12 @@ new), a step input gathered from that state, and sampling deferred to
 `sample_tokens`, which returns an output that resolves device tokens lazily so
 the engine can schedule and submit the next step first.
 
+With async scheduling and drafts, vLLM schedules a step before it has read the
+last one: it counts every draft as accepted and sends placeholder drafts. The
+runner knows the real ones, so a decode row starts after the tokens the request
+has and verifies the drafts the model made, and a request that a stop token or
+its length has already finished does not run.
+
 Device-sampled tokens reach the host one step late. Until then the request's
 last token is pending: the request holds the output that will read it, and
 the next step passes a reader of that token to the model, which may instead
@@ -14,7 +20,7 @@ take the token from its own device state.
 
 import random
 from collections.abc import Callable  # noqa: TC003 - a dataclass field type
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from typing import override
 
@@ -60,6 +66,10 @@ class Request:
     # The output and row of a device-sampled token the host has not read; the
     # token is at position num_tokens - 1.
     pending: "tuple[AsyncOutput, int] | None" = None
+    # The drafts the model made after its last token, and whether a stop token or
+    # the length limit has finished it (see `_stops`).
+    drafts: list[int] = field(default_factory=list)
+    stopped: bool = False
 
 
 @dataclass
@@ -150,6 +160,7 @@ class Runner:
         self.device_top_k = device_top_k(model, self.max_drafts)
         self.spec_step: tuple[_Step, list[list[int]], SpecStepOutput] | None = None
         self.drafts: DraftTokenIds | None = None
+        self.stopped_ids: list[str] = []  # of the submitted speculative step
 
     # -- request state -----------------------------------------------------
 
@@ -207,23 +218,30 @@ class Runner:
         req_ids = sorted(out.num_scheduled_tokens, key=lambda r: self.requests[r].slot)
         reqs = [self.requests[r] for r in req_ids]
         if self.max_drafts:
-            return self._execute_speculative(out, req_ids, reqs)
+            return self._execute_speculative(out, req_ids)
         batch = self._batch(reqs, [out.num_scheduled_tokens[r] for r in req_ids])
         self.step = _Step(req_ids, reqs, batch, self.model.execute(batch))
         return None
 
-    def _execute_speculative(
-        self, out: SchedulerOutput, req_ids: list[str], reqs: list[Request]
-    ) -> None:
-        drafts = [out.scheduled_spec_decode_tokens.get(r, []) for r in req_ids]
+    def _execute_speculative(self, out: SchedulerOutput, all_ids: list[str]) -> None:
+        # Async scheduling sends a step of a request that the last one finished.
+        self.stopped_ids = [r for r in all_ids if self.requests[r].stopped]
+        req_ids = [r for r in all_ids if not self.requests[r].stopped]
+        reqs = [self.requests[r] for r in req_ids]
+        if not reqs:
+            self.spec_step = None
+            return
+        rows = [
+            self._row_drafts(out, r, req) for r, req in zip(req_ids, reqs, strict=True)
+        ]
+        drafts = [draft for draft, _ in rows]
+        scheduled = [count for _, count in rows]
         for req, draft in zip(reqs, drafts, strict=True):
             end = req.num_tokens + len(draft)
             if end > len(req.tokens):
                 raise RuntimeError("draft tokens exceed the model context")
             req.tokens[req.num_tokens : end] = torch.tensor(draft, dtype=torch.int32)
-        batch = self._batch(
-            reqs, [out.num_scheduled_tokens[r] for r in req_ids], drafts
-        )
+        batch = self._batch(reqs, scheduled, drafts)
         execute = getattr(self.model, "execute_speculative", None)
         if execute is None:
             raise RuntimeError("the model does not support speculative decoding")
@@ -244,6 +262,20 @@ class Runner:
             drafts,
             result,
         )
+
+    @staticmethod
+    def _row_drafts(
+        out: SchedulerOutput, req_id: str, req: Request
+    ) -> tuple[list[int], int]:
+        """A row's drafts and scheduled tokens."""
+        draft = out.scheduled_spec_decode_tokens.get(req_id, [])
+        if req.num_computed >= req.num_tokens - 1 > 0 and (not draft or draft[0] < 0):
+            # A decode row: async scheduling counted the last step's drafts as
+            # accepted and sent placeholders for this one's.
+            draft = req.drafts[: len(draft)]
+            req.num_computed = req.num_tokens - 1
+            return draft, 1 + len(draft)
+        return draft, out.num_scheduled_tokens[req_id]
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         drafts, self.drafts = self.drafts, None
@@ -334,8 +366,15 @@ class Runner:
 
     def _sample_speculative(self, grammar: GrammarOutput | None) -> AsyncOutput:
         pending, self.spec_step = self.spec_step, None
+        stopped = self.stopped_ids
+        self.stopped_ids = []
         if pending is None:
-            raise RuntimeError("sample_tokens without a submitted step")
+            if not stopped:
+                raise RuntimeError("sample_tokens without a submitted step")
+            empty: list[list[int]] = [[] for _ in stopped]
+            return SpecAsyncOutput(
+                ModelRunnerOutput(req_ids=stopped, sampled_token_ids=empty)
+            )
         step, drafts, result = pending
         tokens, next_drafts = list(result.sampled_tokens), list(result.draft_tokens)
         logprobs: dict[int, LogprobsLists] = {}
@@ -346,11 +385,14 @@ class Runner:
             for i, nxt in zip(result.logit_rows, done, strict=True):
                 next_drafts[i] = nxt
         self._commit_speculative(step, drafts, tokens, next_drafts)
-        self.drafts = DraftTokenIds(req_ids=step.req_ids, draft_token_ids=next_drafts)
+        req_ids = step.req_ids + stopped
+        self.drafts = DraftTokenIds(
+            req_ids=req_ids, draft_token_ids=next_drafts + [[] for _ in stopped]
+        )
         output = ModelRunnerOutput(
-            req_ids=step.req_ids,
-            sampled_token_ids=tokens,
-            logprobs=_spec_logprobs(tokens, logprobs),
+            req_ids=req_ids,
+            sampled_token_ids=tokens + [[] for _ in stopped],
+            logprobs=_spec_logprobs(tokens + [[] for _ in stopped], logprobs),
         )
         return SpecAsyncOutput(output)
 
@@ -409,7 +451,29 @@ class Runner:
             if end > len(req.tokens):
                 raise RuntimeError("sampled tokens exceed the model context")
             req.tokens[req.num_tokens : end] = torch.tensor(got, dtype=torch.int32)
+            req.stopped = self._stops(req, got)
             req.num_tokens = end
+            req.drafts = list(nxt)
+
+    def _stops(self, req: Request, got: list[int]) -> bool:
+        """Whether vLLM finishes the request at one of `got`.
+
+        `got` are the tokens after its `num_tokens`. This is `check_stop` without
+        its rarer conditions, so it never stops a request that vLLM continues.
+        """
+        params = req.sampling.params
+        stop = params.stop_token_ids_set
+        count = req.num_tokens
+        for token in got:
+            count += 1
+            if token == params.eos_token_id or token in stop:
+                return True
+            if (
+                count >= self.max_model_len
+                or count - req.sampling.prompt_len >= (params.max_tokens or 0) > 0
+            ):
+                return True
+        return False
 
     def _sample_host(
         self,

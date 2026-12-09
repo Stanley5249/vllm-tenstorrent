@@ -1,5 +1,6 @@
 """Runner state for scheduler outputs that `LLM` cannot easily produce."""
 
+import dataclasses
 import gc
 import weakref
 from types import SimpleNamespace
@@ -240,3 +241,43 @@ def test_a_speculative_model_samples_rows_within_its_top_k() -> None:
     runner.execute(step([sampled]))
     assert runner.sample(None).get_output().sampled_token_ids == [[30]]
     assert seen == [(False, 20)]
+
+
+def test_async_steps_verify_the_models_own_drafts() -> None:
+    from vllm_tenstorrent.model import Batch, SpecStepOutput
+
+    cfg = config(max_num_seqs=1)
+    cfg.speculative_config = SimpleNamespace(num_speculative_tokens=2)  # type: ignore[assignment]
+    seen: list[tuple[int, list[int]]] = []
+
+    class SpecModel(FakeModel):
+        def execute_speculative(
+            self, batch: Batch, drafts: list[list[int]]
+        ) -> SpecStepOutput:
+            seen.append((int(batch.starts[0]), drafts[0]))
+            if not drafts[0]:
+                return SpecStepOutput([[18]], [[19, 20]])
+            if drafts[0] == [19, 20]:
+                return SpecStepOutput([[19, 7]], [[8, 9]])  # rejects 20
+            return SpecStepOutput([[8, 9, 2]], [[3, 4]])  # 2 is the stop token
+
+    runner = Runner(cfg, SpecModel(cfg))
+    prompt = dataclasses.replace(
+        new("a", list(range(10, 18)), 1),
+        sampling_params=SamplingParams(
+            temperature=0, max_tokens=50, stop_token_ids=[2]
+        ),
+    )
+    runner.execute(step([prompt]))
+    assert runner.sample(None).get_output().sampled_token_ids == [[18]]
+    # vLLM counts every draft as accepted and sends placeholders.
+    for computed in (8, 11, 14):
+        out = decode("a", computed)
+        out.num_scheduled_tokens["a"] = 3
+        out.total_num_scheduled_tokens = 3
+        out.scheduled_spec_decode_tokens["a"] = [-1, -1]
+        runner.execute(out)
+        tokens = runner.sample(None).get_output().sampled_token_ids
+    assert seen == [(0, []), (8, [19, 20]), (10, [8, 9])]
+    assert tokens == [[]]  # the request had stopped at token 2
+    assert runner.requests["a"].tokens[:14].tolist() == [*range(10, 20), 7, 8, 9, 2]
