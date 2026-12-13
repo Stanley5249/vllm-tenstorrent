@@ -291,3 +291,12 @@ def test_preemption_resumes_with_the_same_tokens(
     preempted.clear()
     assert generate(small, batch, params) == expected
     assert preempted
+
+
+def test_engine_core_gets_time_to_close_the_mesh(llm: LLM) -> None:
+    from vllm.v1.engine.utils import get_engine_process_shutdown_timeout
+
+    from vllm_tenstorrent.platform import SHUTDOWN_WINDOW_S
+
+    del llm  # the platform has configured an engine
+    assert get_engine_process_shutdown_timeout(0, None) == SHUTDOWN_WINDOW_S

@@ -39,7 +39,7 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 
-from vllm_tenstorrent import sampler
+from vllm_tenstorrent import sampler, tracing
 from vllm_tenstorrent.model import (
     Batch,
     DeviceSampling,
@@ -80,6 +80,7 @@ class _Step:
     reqs: list[Request]
     batch: Batch
     output: StepOutput
+    index: int  # the runner's step count, as in its Tracy zones
 
 
 class AsyncOutput(AsyncModelRunnerOutput):
@@ -95,6 +96,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         # Only what resolving needs, not the step: its batch holds readers of
         # earlier outputs, which would chain every step of a long decode.
         self.req_ids = step.req_ids
+        self.step_index = step.index
         self.tokens = tokens
         # (row, request, position of its token)
         self._writes: list[tuple[int, Request, int]] = [
@@ -107,7 +109,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
     def resolve(self) -> ModelRunnerOutput:
         if self._output is None:
             if self._read is not None:
-                values = self._read()
+                with tracing.zone("runner.read_tokens", self._label):
+                    values = self._read()
                 for i, req, pos in self._writes:
                     token = int(values[i])
                     self.tokens[i] = [token]
@@ -124,6 +127,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 logprobs=self.logprobs,
             )
         return self._output
+
+    def _label(self) -> str:
+        return f"step {self.step_index}"
 
     def token(self, row: int) -> int:
         return self.resolve().sampled_token_ids[row][0]
@@ -161,12 +167,18 @@ class Runner:
         self.spec_step: tuple[_Step, list[list[int]], SpecStepOutput] | None = None
         self.drafts: DraftTokenIds | None = None
         self.stopped_ids: list[str] = []  # of the submitted speculative step
+        # The current step, counting from 0 the steps that schedule tokens, as
+        # vLLM numbers its Iteration(N) logs.
+        self.step_index = -1
 
     # -- request state -----------------------------------------------------
 
     def update(self, out: SchedulerOutput) -> None:
-        for req_id in sorted(out.finished_req_ids | (out.preempted_req_ids or set())):
-            self._remove(req_id)
+        preempted = out.preempted_req_ids or set()
+        for req_id in sorted(out.finished_req_ids | preempted):
+            if self._remove(req_id):
+                reason = "preempted" if req_id in preempted else "released"
+                tracing.message(f"request {req_id} {reason}")
         for new in out.scheduled_new_reqs:
             # A streaming-input continuation comes back under the same id.
             self._remove(new.req_id)
@@ -188,6 +200,10 @@ class Runner:
                 sampling=row,
                 host_sampled=sampler.needs_host(row, self.device_top_k),
             )
+            tracing.message(
+                f"request {new.req_id} scheduled: prompt {new.prompt_len}; "
+                f"computed {new.num_computed_tokens}"
+            )
         cached = out.scheduled_cached_reqs
         for req_id, computed, new_blocks in zip(
             cached.req_ids,
@@ -201,24 +217,37 @@ class Runner:
                 for ids, more in zip(req.block_ids, new_blocks, strict=True):
                     ids.extend(more)
 
-    def _remove(self, req_id: str) -> None:
+    def _remove(self, req_id: str) -> bool:
         req = self.requests.pop(req_id, None)
         if req is not None:
             self.free_slots.append(req.slot)
+        return req is not None
 
     # -- execution ---------------------------------------------------------
 
+    def _label(self) -> str:
+        return f"step {self.step_index}"
+
     def execute(self, out: SchedulerOutput) -> ModelRunnerOutput | None:
-        self.update(out)
         if out.total_num_scheduled_tokens == 0:
+            self.update(out)
             return EMPTY_MODEL_RUNNER_OUTPUT
+        self.step_index += 1
+        tracing.frame()
+        with tracing.zone("runner.execute", self._label):
+            return self._execute(out)
+
+    def _execute(self, out: SchedulerOutput) -> ModelRunnerOutput | None:
+        self.update(out)
         # Rows by slot: a request keeps its place among the rows that stay.
         req_ids = sorted(out.num_scheduled_tokens, key=lambda r: self.requests[r].slot)
         reqs = [self.requests[r] for r in req_ids]
         if self.max_drafts:
             return self._execute_speculative(out, req_ids)
         batch = self._batch(reqs, [out.num_scheduled_tokens[r] for r in req_ids])
-        self.step = _Step(req_ids, reqs, batch, self.model.execute(batch))
+        with tracing.zone("model.execute", lambda: describe(self.step_index, batch)):
+            output = self.model.execute(batch)
+        self.step = _Step(req_ids, reqs, batch, output, self.step_index)
         return None
 
     def _execute_speculative(self, out: SchedulerOutput, all_ids: list[str]) -> None:
@@ -243,7 +272,10 @@ class Runner:
         execute = getattr(self.model, "execute_speculative", None)
         if execute is None:
             raise RuntimeError("the model does not support speculative decoding")
-        result: SpecStepOutput = execute(batch, drafts)
+        with tracing.zone(
+            "model.execute", lambda: describe(self.step_index, batch, drafts)
+        ):
+            result: SpecStepOutput = execute(batch, drafts)
         rows = len(reqs)
         if len(result.sampled_tokens) != rows or len(result.draft_tokens) != rows:
             raise RuntimeError(
@@ -256,7 +288,7 @@ class Runner:
             if not batch.sample[i] or logits.shape != (len(drafts[i]) + 1, self.vocab):
                 raise RuntimeError("the model's logits do not match its logit rows")
         self.spec_step = (
-            _Step(req_ids, reqs, batch, StepOutput([], None)),
+            _Step(req_ids, reqs, batch, StepOutput([], None), self.step_index),
             drafts,
             result,
         )
@@ -330,6 +362,10 @@ class Runner:
         )
 
     def sample(self, grammar: GrammarOutput | None) -> AsyncOutput:
+        with tracing.zone("runner.sample", self._label):
+            return self._sample(grammar)
+
+    def _sample(self, grammar: GrammarOutput | None) -> AsyncOutput:
         if self.max_drafts:
             return self._sample_speculative(grammar)
         step, self.step = self.step, None
@@ -541,3 +577,26 @@ def _spec_logprobs(
             ranks[at : at + len(got)] = r.sampled_token_ranks
         at += len(got)
     return LogprobsLists(ids, values, ranks, cu)
+
+
+def describe(index: int, batch: Batch, drafts: list[list[int]] | None = None) -> str:
+    """What a step runs, as its model zone's name.
+
+    A decode row samples after one token and its drafts; every other row is a
+    prefill chunk. Parts join with semicolons, because tracy-csvexport does not
+    quote commas.
+    """
+    lengths = batch.ends - batch.starts
+    if drafts is None:
+        drafts = [[] for _ in range(batch.num_rows)]
+    draft_counts = np.array([len(d) for d in drafts], dtype=np.int32)
+    decode = batch.sample & (lengths == 1 + draft_counts)
+    parts = [
+        f"step {index}: {int(decode.sum())} decode",
+        f"{int((~decode).sum())} prefill ({int(lengths[~decode].sum())} tokens)",
+    ]
+    if draft_counts.any():
+        parts.append(f"{int(draft_counts.sum())} drafts")
+    if batch.host_logits.any():
+        parts.append(f"{int(batch.host_logits.sum())} host-sampled")
+    return "; ".join(parts)

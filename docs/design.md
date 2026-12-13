@@ -41,6 +41,28 @@ A CPU build of vLLM (d865a2) would provide that sampler, and its probabilities m
 
 To move the pin, build the new revision with `VLLM_TARGET_DEVICE=empty VLLM_REQUIRE_RUST_FRONTEND=1 uv build --wheel --python 3.12`, which needs `cargo` and takes about 2.5 minutes. The second variable makes the build fail instead of dropping the Rust frontend. Attach the wheel to a new release and update the URL in `pyproject.toml`.
 
+## Profiling
+
+The runner receives the scheduler output, so it can label each engine step with its batch. Capture the EngineCore process with Tracy and start the server with `--enable-logging-iteration-details` to compare frames with the vLLM log.
+
+The worker enables [Tracy annotations](../src/vllm_tenstorrent/tracing.py) when it opens a mesh. Each step that schedules tokens starts a frame. Read the batch and step number from the zone names.
+
+| Zone | Name |
+| --- | --- |
+| `worker.load_model`, `worker.warmup` |  |
+| `runner.execute` | `step N`, one per frame |
+| `model.execute` | `step N: D decode; P prefill (T tokens)`, plus drafts and host-sampled rows |
+| `runner.sample` | `step N` |
+| `runner.read_tokens` | `step N`, the wait for that step's device tokens |
+
+Messages mark `request <id> scheduled: prompt <len>; computed <tokens>`, `request <id> preempted` and `request <id> released`. A request is released when the runner frees its slot, one step after it finished. `N` counts the steps that schedule tokens from 0, as do the `Iteration(N)` lines that `--enable-logging-iteration-details` logs. vLLM's `/metrics` and OTLP export cover request latencies. Without a capture each zone costs about 0.1 µs, and a host-only model never imports ttnn.
+
+With `TT_METAL_DEVICE_PROFILER=1`, the worker discards the device markers of warmup, and tt-metal reads the rest when the mesh closes. The device buffer holds a fixed number of markers per core, and tt-metal drops later markers and warns when it is full, so a long run keeps device data only for its start. The host zones cover the whole run.
+
+vLLM kills EngineCore when its shutdown timeout runs out, and the default for `--shutdown-timeout 0` is no wait. The platform sets `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS` to 120 unless it is set, so the worker can close the mesh and read the device profiler.
+
+For long sessions, start with host zones. Use a short run for device profiling and check for dropped markers before comparing timings.
+
 ## Limitations
 
 - One device worker: no tensor, pipeline or data parallel across vLLM workers. A model may still use a multi-chip mesh.

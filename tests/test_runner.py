@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from typing import cast
 
 import numpy as np
+import pytest
 from vllm.config import VllmConfig
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import (
@@ -15,6 +16,7 @@ from vllm.v1.core.sched.output import (
     SchedulerOutput,
 )
 
+from vllm_tenstorrent import tracing
 from vllm_tenstorrent.runner import Runner
 from vllm_tenstorrent.testing import FakeModel
 
@@ -281,3 +283,74 @@ def test_async_steps_verify_the_models_own_drafts() -> None:
     assert seen == [(0, []), (8, [19, 20]), (10, [8, 9])]
     assert tokens == [[]]  # the request had stopped at token 2
     assert runner.requests["a"].tokens[:14].tolist() == [*range(10, 20), 7, 8, 9, 2]
+
+
+class Recorder:
+    """Records the calls `tracing` makes to ttnn's profiler bindings."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, str]] = []
+        self.open: list[str] = []
+
+    def start_tracy_zone(self, source: str, kind: str, line: int) -> None:
+        del source, line
+        self.open.append(kind)
+
+    def stop_tracy_zone(self, name: str = "") -> None:
+        self.events.append((self.open.pop(), name))
+
+    def tracy_message(self, text: str) -> None:
+        self.events.append(("message", text))
+
+    def tracy_frame(self) -> None:
+        self.events.append(("frame", ""))
+
+
+def run(runner: Runner) -> list[list[int]]:
+    """One 8-token prefill and two decode steps; the tokens each step sampled."""
+    runner.execute(step([new("a", list(range(10, 18)), 1)]))
+    outputs = [runner.sample(None)]
+    for computed in (8, 9):
+        runner.execute(decode("a", computed))
+        outputs.append(runner.sample(None))
+    runner.update(step([], finished={"a"}))
+    return [o.get_output().sampled_token_ids[0] for o in outputs]
+
+
+def fresh_runner() -> Runner:
+    cfg = config(max_num_seqs=1)
+    model = FakeModel(cfg)
+    model.kv = np.full((4, BLOCK), -1, dtype=np.int64)
+    return Runner(cfg, model)
+
+
+def test_zones_name_each_step_and_leave_tokens_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plain = run(fresh_runner())
+    recorder = Recorder()
+    monkeypatch.setattr(tracing, "_profiler", recorder)
+    traced = run(fresh_runner())
+
+    assert traced == plain
+    assert recorder.open == []
+    events = recorder.events
+    assert events[:5] == [
+        ("frame", ""),
+        ("message", "request a scheduled: prompt 8; computed 0"),
+        ("model.execute", "step 0: 0 decode; 1 prefill (8 tokens)"),
+        ("runner.execute", "step 0"),
+        ("runner.sample", "step 0"),
+    ]
+    assert ("model.execute", "step 2: 1 decode; 0 prefill (0 tokens)") in events
+    # FakeModel returns device tokens one step late; the next step reads them.
+    assert ("runner.read_tokens", "step 0") in events
+    assert ("message", "request a released") in events
+    assert events.count(("frame", "")) == 3
+
+
+def test_disabled_tracing_calls_nothing() -> None:
+    assert tracing._profiler is None
+    with tracing.zone("anything", lambda: pytest.fail("name built while disabled")):
+        tracing.frame()
+        tracing.message("ignored")

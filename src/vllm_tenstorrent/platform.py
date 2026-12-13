@@ -1,5 +1,6 @@
 """The vLLM platform: configuration checks and the worker class."""
 
+import os
 from typing import TYPE_CHECKING, override
 
 import torch
@@ -15,6 +16,9 @@ else:
     ModelConfig = VllmConfig = EngineInput = PoolingParams = SamplingParams = object
 
 logger = init_logger(__name__)
+
+# Seconds EngineCore gets to close its mesh after vLLM asks it to stop.
+SHUTDOWN_WINDOW_S = 120
 
 
 class TTPlatform(Platform):
@@ -76,6 +80,12 @@ class TTPlatform(Platform):
         if parallel.worker_cls == "auto":
             parallel.worker_cls = "vllm_tenstorrent.worker.TTWorker"
         parallel.distributed_executor_backend = "uni"
+        # On shutdown, vLLM kills EngineCore after this window. The worker
+        # must close the mesh first, which also reads the device profiler, or
+        # the next process may find the card unusable.
+        os.environ.setdefault(
+            "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", str(SHUTDOWN_WINDOW_S)
+        )
 
         scheduler = vllm_config.scheduler_config
         if scheduler.scheduler_cls is None:

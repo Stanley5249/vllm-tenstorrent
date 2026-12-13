@@ -1,34 +1,33 @@
 # vllm-tenstorrent
 
-A Tenstorrent backend for upstream vLLM. It plugs into vLLM as a platform, runs a Model Runner V2 style runner without CUDA, and works with vLLM's Rust frontend. Models live in their own packages and register under the `vllm_tenstorrent.models` entry point; [tt-models](https://github.com/Stanley5249/tt-models) provides Gemma 4 26B-A4B on an N300.
+Installing this package registers the Tenstorrent platform with vLLM. To serve Gemma 4 or Qwen4 on an N300, follow the [tt-models quick start](https://github.com/Stanley5249/tt-models).
 
-    pixi install                       # installs the vLLM main wheel (empty target, Rust frontend)
-    pixi run pytest                    # host tests with a fake model under the real engine
-    VLLM_USE_RUST_FRONTEND=1 pixi run vllm serve <checkpoint> --language-model-only ...
+## Run the host tests
 
-A model package depends on this one and adds an entry point:
+[Install Pixi](https://pixi.prefix.dev/latest/installation/) and run the checks from this checkout. You can test the runner without a card or model weights.
+
+```sh
+pixi global install just bun tombi
+pixi install
+just ci
+```
+
+The [engine tests](tests/test_engine.py) use a fake model with vLLM's scheduler. They look for `google/gemma-4-26B-A4B-it-qat-q4_0-unquantized` in the default Hugging Face cache. Without that snapshot, `just ci` can pass with the engine tests skipped. The serving checkpoint has a different cache path.
+
+## Register a model
+
+Implement the [model interface](src/vllm_tenstorrent/model.py) in your package. Add vllm-tenstorrent as a dependency and register the Hugging Face architecture in `pyproject.toml`.
 
 ```toml
 [project.entry-points."vllm_tenstorrent.models"]
 Gemma4ForConditionalGeneration = "tt_models.models.gemma4.tenstorrent:Gemma4"
 ```
 
-`additional_config={"tenstorrent": {"model": "module:Class"}}` overrides the lookup. The `tenstorrent` section is one flat mapping: the backend owns `model`, and a model class names a Pydantic model of its own keys in `config_type`. Unknown keys fail at startup.
+To override the lookup, pass `--additional-config '{"tenstorrent":{"model":"module:Class"}}'` to `vllm serve`. In Python, pass the same mapping as `additional_config`.
 
-Run `pixi global install just bun tombi` for development. Use `just ci` to check formatting, lint Python and TOML, check types and run host tests.
+The backend reserves `model`. Set your model class's `config_type` attribute to the Pydantic class that validates the other keys. Unknown keys fail at startup.
 
-## Layout
-
-| Path | What |
-| --- | --- |
-| `src/vllm_tenstorrent/model.py` | The model interface: `Model`, `Batch`, `StepOutput`, `MeshSpec` |
-| `src/vllm_tenstorrent/runner.py` | Request state, step batches, async outputs |
-| `src/vllm_tenstorrent/sampler.py` | Host sampler for what the device sampler does not do |
-| `src/vllm_tenstorrent/worker.py`, `platform.py`, `device.py` | vLLM worker and platform, mesh lifetime |
-| `src/vllm_tenstorrent/testing.py` | `FakeModel`, a host-only model that checks the runner contract |
-| `scripts/bench_agentic.py` | Multi-turn agentic serving benchmark |
-
-[docs/design.md](docs/design.md) explains the design and its limitations; [docs/performance.md](docs/performance.md) has the measurements against the previous backend.
+See [how the runner works](docs/design.md) or [reproduce the Gemma 4 benchmarks](docs/performance.md).
 
 ## License
 

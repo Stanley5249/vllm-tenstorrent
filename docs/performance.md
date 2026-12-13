@@ -1,6 +1,6 @@
 # Performance
 
-Gemma 4 26B-A4B on an N300d, served by tt-models through this package, vLLM d865a269 and the Rust frontend, against the old tt-models plugin with the Python frontend. The full setup, per-run data and the agentic noise analysis are in tt-models' [2026-12-05 backend record](https://github.com/Stanley5249/tt-models/blob/feat/vllm-tenstorrent/docs/experiments/2026-12-05-vllm-tenstorrent-backend.md).
+Gemma 4 26B-A4B on an N300d, served by tt-models through this package, vLLM d865a269 and the Rust frontend, against the old tt-models plugin with the Python frontend. The full setup, per-run data and the agentic noise analysis are in tt-models' [2026-12-05 backend record](https://github.com/Stanley5249/tt-models/blob/main/docs/experiments/2026-12-05-vllm-tenstorrent-backend.md).
 
 ## Result
 

@@ -1,5 +1,6 @@
 """The worker: owns the mesh and the model, and hands steps to the runner."""
 
+import os
 from typing import Any, override
 
 import torch
@@ -12,7 +13,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 from vllm.v1.outputs import AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOutput
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
-from vllm_tenstorrent import device, scheduler
+from vllm_tenstorrent import device, scheduler, tracing
 from vllm_tenstorrent.model import MeshSpec, Model, resolve_model_class
 from vllm_tenstorrent.runner import Runner
 
@@ -51,13 +52,15 @@ class TTWorker(WorkerBase):
         if self.mesh_spec is not None:
             logger.info("Opening a %s mesh", self.mesh_spec.shape)
             self.mesh = device.open_mesh(self.mesh_spec)
+            tracing.enable()
 
     @override
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         if load_dummy_weights:
             raise ValueError("dummy weights are not supported")
         try:
-            self.model = self.model_cls.load(self.vllm_config, self.mesh)
+            with tracing.zone("worker.load_model"):
+                self.model = self.model_cls.load(self.vllm_config, self.mesh)
             if self.vllm_config.speculative_config is not None and not callable(
                 getattr(self.model, "execute_speculative", None)
             ):
@@ -107,7 +110,16 @@ class TTWorker(WorkerBase):
 
     @override
     def compile_or_warm_up_model(self) -> CompilationTimes:
-        self._model().warmup()
+        with tracing.zone("worker.warmup"):
+            self._model().warmup()
+        if self.mesh is not None and os.environ.get("TT_METAL_DEVICE_PROFILER") == "1":
+            # Warmup can fill the device profiler's buffer before the first
+            # request. tt-metal reads the buffer again when the mesh closes.
+            import ttnn
+
+            ttnn.DiscardDeviceProfiler(self.mesh)
+            tracing.message("warmup done: device profiler emptied")
+            logger.info("Discarded the device profiler's warmup markers")
         set_random_seed(self.model_config.seed)
         return CompilationTimes(language_model=0.0, encoder=0.0)
 
