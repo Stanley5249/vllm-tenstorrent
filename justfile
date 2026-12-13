@@ -7,8 +7,9 @@ fmt: _oxfmt (_ruff "format") _just-fmt
 # Format, then apply the linter's automatic fixes.
 fix: fmt (_ruff "check" "--fix")
 
-# Lint Python, warnings as errors.
+# Lint Python and TOML.
 lint: (_ruff "check" "--output-format=concise")
+    tombi --quiet lint
 
 # Type-check Python against the runtime environment.
 typecheck:

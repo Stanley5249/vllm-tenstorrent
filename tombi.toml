@@ -1,0 +1,5 @@
+# SchemaStore's Pixi workspace schema predates subdir.
+[[schemas]]
+root = "tool.pixi.workspace"
+path = "https://pixi.sh/latest/schema/manifest/schema.json#/$defs/Workspace"
+include = ["pyproject.toml"]

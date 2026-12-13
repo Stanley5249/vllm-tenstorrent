@@ -15,6 +15,8 @@ Gemma4ForConditionalGeneration = "tt_models.models.gemma4.tenstorrent:Gemma4"
 
 `additional_config={"tenstorrent": {"model": "module:Class"}}` overrides the lookup. The `tenstorrent` section is one flat mapping: the backend owns `model`, and a model class names a Pydantic model of its own keys in `config_type`. Unknown keys fail at startup.
 
+Run `pixi global install just bun tombi` for development. Use `just ci` to check formatting, lint Python and TOML, check types and run host tests.
+
 ## Layout
 
 | Path | What |
