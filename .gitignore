@@ -1,12 +1,7 @@
-# Environments and caches
+# Local environment
 .env
 .pixi/
 __pycache__/
-.ruff_cache/
-.pytest_cache/
 
-# Run outputs and logs
-artifacts/
-/artifacts
-logs/
-/logs
+# Outputs may be directories or symlinks.
+artifacts
