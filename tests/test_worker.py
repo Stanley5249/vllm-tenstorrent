@@ -1,0 +1,39 @@
+import multiprocessing as mp
+import os
+import time
+from multiprocessing.synchronize import Event
+
+import pytest
+
+from vllm_tenstorrent.worker import STACK_SIGNAL, install_stack_dumps
+
+
+def spin_in_a_step(ready: Event) -> None:
+    install_stack_dumps()
+    ready.set()
+    while True:
+        time.sleep(0.01)
+
+
+def test_the_stack_signal_prints_stacks_and_keeps_running(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    # spawn starts a fresh interpreter, so the child inherits no torch or ttnn state.
+    ctx = mp.get_context("spawn")
+    ready = ctx.Event()
+    child = ctx.Process(target=spin_in_a_step, args=(ready,))
+    child.start()
+    try:
+        assert ready.wait(timeout=30)
+        assert child.pid is not None
+        os.kill(child.pid, STACK_SIGNAL)
+        err = ""
+        deadline = time.monotonic() + 5
+        while "in spin_in_a_step" not in err and time.monotonic() < deadline:
+            time.sleep(0.01)
+            err += capfd.readouterr().err
+        assert "in spin_in_a_step" in err
+        assert child.is_alive()
+    finally:
+        child.kill()
+        child.join()

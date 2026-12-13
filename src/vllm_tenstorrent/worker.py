@@ -1,6 +1,8 @@
 """The worker: owns the mesh and the model, and hands steps to the runner."""
 
+import faulthandler
 import os
+import signal
 from typing import Any, override
 
 import torch
@@ -18,6 +20,22 @@ from vllm_tenstorrent.model import MeshSpec, Model, resolve_model_class
 from vllm_tenstorrent.runner import Runner
 
 logger = init_logger(__name__)
+
+# Prints every thread's Python stack to stderr, the server log, and keeps running.
+STACK_SIGNAL = signal.SIGUSR1
+
+
+def install_stack_dumps() -> None:
+    """Print this process's Python stacks on a fatal signal and on `STACK_SIGNAL`.
+
+    ttnn calls hold the GIL, so a step that hangs on the device also blocks
+    vLLM's watchdog thread. faulthandler writes from its C signal handler
+    instead: a client that sees the engine stop stepping can ask where it
+    waits, and a SIGBUS or SIGSEGV leaves the op that faulted in the log.
+    """
+    faulthandler.enable(all_threads=True)
+    faulthandler.register(STACK_SIGNAL, all_threads=True, chain=False)
+    logger.info("Send %s to pid %d to print its stacks", STACK_SIGNAL.name, os.getpid())
 
 
 class TTWorker(WorkerBase):
@@ -42,6 +60,7 @@ class TTWorker(WorkerBase):
     @override
     def init_device(self) -> None:
         self.device = torch.device("cpu")
+        install_stack_dumps()
         set_random_seed(self.model_config.seed)
         spec = self.vllm_config.speculative_config
         if spec and spec.num_speculative_tokens > getattr(
