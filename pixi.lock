@@ -49,7 +49,7 @@ environments:
       - conda: https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.2/tt-metal-0.83.0%2Bconda.2-0.conda
       - pypi: ./
       - pypi: direct+https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.2/ttnn-0.83.0%2Bconda.2-cp312-cp312-linux_x86_64.whl
-      - pypi: git+https://github.com/vllm-project/vllm.git?rev=d865a269aa219b5cdebd9a6388711e90cc603e07#d865a269aa219b5cdebd9a6388711e90cc603e07
+      - pypi: direct+https://github.com/Stanley5249/vllm-tenstorrent/releases/download/vllm-build-d865a269/vllm-0.35.0rc1.dev271%2Bgd865a269a.empty-cp312-cp312-linux_x86_64.whl
       - pypi: https://download-r2.pytorch.org/whl/cpu/torch-2.14.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: https://download-r2.pytorch.org/whl/cpu/torchvision-0.29.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/04/4b/29cac41a4d98d144bf5f6d33995617b185d14b22401f75ca86f384e87ff1/h11-0.16.0-py3-none-any.whl
@@ -721,7 +721,7 @@ packages:
   - seaborn>=0.13.2
   - ml-dtypes
   requires_python: '>=3.10'
-- pypi: git+https://github.com/vllm-project/vllm.git?rev=d865a269aa219b5cdebd9a6388711e90cc603e07#d865a269aa219b5cdebd9a6388711e90cc603e07
+- pypi: direct+https://github.com/Stanley5249/vllm-tenstorrent/releases/download/vllm-build-d865a269/vllm-0.35.0rc1.dev271%2Bgd865a269a.empty-cp312-cp312-linux_x86_64.whl
   name: vllm
   version: 0.35.0rc1.dev271+gd865a269a.empty
   requires_dist:

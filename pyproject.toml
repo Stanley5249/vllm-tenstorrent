@@ -32,9 +32,8 @@ dev = ["pyrefly>=1.5.2,<2", "pytest>=9.2.0,<10", "ruff>=0.17.6,<0.18"]
 
 [tool.pixi.workspace]
 channels = ["conda-forge"]
-requires-pixi = ">=0.81"
 # The ttnn wheel needs glibc 2.34.
-platforms = [{ platform = "linux-64", glibc = "2.34" }]
+platforms = [{ subdir = "linux-64", glibc = "2.34" }]
 
 # The native libraries the ttnn wheel loads, from the same fork release.
 [tool.pixi.dependencies]
@@ -46,10 +45,6 @@ LD_LIBRARY_PATH = "$CONDA_PREFIX/lib"
 TT_METAL_LOGS_PATH = "${TT_METAL_LOGS_PATH:-$PIXI_PROJECT_ROOT/logs/tt-metal}"
 TT_METAL_RUNTIME_ROOT = "$CONDA_PREFIX/lib/python3.12/site-packages/ttnn/"
 TT_METAL_HOME = "$CONDA_PREFIX/lib/python3.12/site-packages/ttnn"
-# vLLM's source build reads both: requirements/common.txt instead of the CUDA
-# list, and a hard error instead of a wheel without the Rust frontend.
-VLLM_TARGET_DEVICE = "empty"
-VLLM_REQUIRE_RUST_FRONTEND = "1"
 
 [tool.pixi.pypi-dependencies]
 vllm-tenstorrent = { path = ".", editable = true }
@@ -59,9 +54,9 @@ torch = { version = ">=2.14.0,<2.15", index = "https://download.pytorch.org/whl/
 # vLLM's model registry imports upstream's Gemma 4 module, which needs it.
 torchvision = { version = ">=0.29.0,<0.30", index = "https://download.pytorch.org/whl/cpu" }
 ttnn = { url = "https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.2/ttnn-0.83.0%2Bconda.2-cp312-cp312-linux_x86_64.whl" }
-# Upstream main with Model Runner V2 and the Rust frontend, built from source
-# (about 4 minutes, needs cargo); see docs/design.md#building-vllm.
-vllm = { git = "https://github.com/vllm-project/vllm.git", rev = "d865a269aa219b5cdebd9a6388711e90cc603e07" }
+# Upstream main d865a2 with Model Runner V2 and the Rust frontend, as an
+# `empty` target wheel; see docs/design.md#vllm-without-cuda.
+vllm = { url = "https://github.com/Stanley5249/vllm-tenstorrent/releases/download/vllm-build-d865a269/vllm-0.35.0rc1.dev271%2Bgd865a269a.empty-cp312-cp312-linux_x86_64.whl" }
 
 [tool.pixi.pypi-options.dependency-overrides]
 # vLLM asks for >=4.13, which needs numpy 2; ttnn needs numpy<2.

@@ -35,11 +35,11 @@ A CPU build of vLLM (d865a2) would provide that sampler, and its probabilities m
 
 **No Rust in this package.** The Rust frontend is upstream's and needs no changes. The runner's per-step work is small Python next to millisecond device steps; move it to Rust only if a profile says so.
 
-## Building vLLM without CUDA
+## vLLM without CUDA
 
-`VLLM_TARGET_DEVICE=empty` builds vLLM from source with no kernels against CPU torch, in about 2.5 minutes. With `VLLM_REQUIRE_RUST_FRONTEND=1` the build fails instead of silently dropping the Rust frontend, so it needs `cargo`. `pixi install` does this from the pinned git revision.
+`pixi install` installs a [prebuilt wheel](https://github.com/Stanley5249/vllm-tenstorrent/releases/tag/vllm-build-d865a269) of the pinned vLLM revision. The wheel is 40 MB, contains the Rust frontend `vllm-rs` and has no kernels and no torch requirement, so each workspace picks its CPU torch.
 
-A prebuilt wheel works too: `uv build --wheel` of the same revision gives a 40 MB `vllm-*.empty-cp312-cp312-linux_x86_64.whl` that contains `vllm-rs` and has no torch requirement. Publishing one per pinned revision would save every install the Rust build; it is not published yet.
+To move the pin, build the new revision with `VLLM_TARGET_DEVICE=empty VLLM_REQUIRE_RUST_FRONTEND=1 uv build --wheel --python 3.12`, which needs `cargo` and takes about 2.5 minutes. The second variable makes the build fail instead of dropping the Rust frontend. Attach the wheel to a new release and update the URL in `pyproject.toml`.
 
 ## Limitations
 

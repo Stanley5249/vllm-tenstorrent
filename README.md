@@ -2,7 +2,7 @@
 
 A Tenstorrent backend for upstream vLLM. It plugs into vLLM as a platform, runs a Model Runner V2 style runner without CUDA, and works with vLLM's Rust frontend. Models live in their own packages and register under the `vllm_tenstorrent.models` entry point; [tt-models](https://github.com/Stanley5249/tt-models) provides Gemma 4 26B-A4B on an N300.
 
-    pixi install                       # builds vLLM main (empty target, Rust frontend)
+    pixi install                       # installs the vLLM main wheel (empty target, Rust frontend)
     pixi run pytest                    # host tests with a fake model under the real engine
     VLLM_USE_RUST_FRONTEND=1 pixi run vllm serve <checkpoint> --language-model-only ...
 
