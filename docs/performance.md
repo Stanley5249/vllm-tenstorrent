@@ -7,7 +7,7 @@ Gemma 4 26B-A4B on an N300d, served by tt-models through this package, vLLM d865
 The new backend matches the old one within run-to-run noise. Mean of three runs per point, greedy unless marked. TTFT varied by up to 4% between runs at 4 and 16 users, so smaller TTFT differences are not resolved:
 
 | Point | TTFT old | TTFT new | TPOT old | TPOT new | p99 gap old | p99 gap new |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| --- | --: | --: | --: | --: | --: | --: |
 | 1 user, 128 in | 149 ms | 148 ms | 9.6 ms | 9.6 ms | 29.3 ms | 17.2 ms |
 | 1 user, 2048 in | 757 ms | 752 ms | 10.2 ms | 10.2 ms | 31.3 ms | 21.0 ms |
 | 4 users, 128 in | 361 ms | 359 ms | 14.1 ms | 14.2 ms | 44.5 ms | 29.1 ms |

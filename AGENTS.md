@@ -2,7 +2,8 @@
 
 ## Checks
 
-- `pixi run ruff format --check`, `pixi run ruff check`, `pixi run pyrefly check`, and `pixi run pytest` run the host gates. The tests need a cached Gemma 4 tokenizer but no device.
+- `just ci` runs the format checks, ruff, pyrefly and the host tests in about 30 s. The tests need a cached Gemma 4 tokenizer but no device.
+- To check a change on the device before tt-models pins it, run tt-models' `scripts/suite.py` with `PYTHONPATH=<this checkout>/src`, so the server imports this checkout instead of the pinned copy. A change to the dependencies or entry points needs a real install instead.
 
 ## Configuration
 
