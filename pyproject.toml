@@ -62,12 +62,8 @@ vllm = { url = "https://github.com/Stanley5249/vllm-tenstorrent/releases/downloa
 # vLLM asks for >=4.13, which needs numpy 2; ttnn needs numpy<2.
 opencv-python-headless = "==4.11.*"
 
-[tool.pixi.feature.dev.pypi-dependencies]
-pyrefly = "*"
-pytest = "*"
-
 [tool.pixi.environments]
-default = { features = ["dev"] }
+default = ["dev"]
 
 [tool.pyrefly]
 preset = "strict"
