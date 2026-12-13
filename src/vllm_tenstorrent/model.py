@@ -37,12 +37,6 @@ class TenstorrentConfig(BaseModel):
     model: str | None = None
 
 
-class NoConfig(BaseModel):
-    """The `config_type` of a model without keys of its own."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-
 @dataclass(frozen=True)
 class MeshSpec:
     """The mesh a model needs; the worker opens it once and closes it at shutdown."""
@@ -51,7 +45,6 @@ class MeshSpec:
     fabric: str | None = None  # a ttnn.FabricConfig member name
     trace_region_size: int = 0
     worker_l1_size: int | None = None  # None keeps ttnn's default
-    num_command_queues: int = 1
 
 
 @dataclass(frozen=True)
@@ -153,8 +146,8 @@ class Model(Protocol):
     # Largest top-k the device sampler supports; 0 when it has none, and every
     # sampled row then asks for host logits.
     max_device_top_k: int
-    # The Pydantic model of this model's keys in the tenstorrent section, or
-    # NoConfig; it should forbid extra keys. Read them with `model_settings`.
+    # The Pydantic model of this model's keys in the tenstorrent section; it
+    # should forbid extra keys. Read them with `model_settings`.
     config_type: ClassVar[type[BaseModel]]
 
     @classmethod

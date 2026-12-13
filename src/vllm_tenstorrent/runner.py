@@ -204,8 +204,6 @@ class Runner:
     def _remove(self, req_id: str) -> None:
         req = self.requests.pop(req_id, None)
         if req is not None:
-            if release := getattr(self.model, "release_slot", None):
-                release(req.slot)
             self.free_slots.append(req.slot)
 
     # -- execution ---------------------------------------------------------

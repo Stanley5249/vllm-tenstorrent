@@ -18,7 +18,6 @@ def open_mesh(spec: MeshSpec) -> Any:
         return ttnn.open_mesh_device(
             ttnn.MeshShape(*spec.shape),
             trace_region_size=spec.trace_region_size,
-            num_command_queues=spec.num_command_queues,
             **kwargs,
         )
     except:
