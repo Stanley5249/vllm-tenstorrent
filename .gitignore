@@ -7,4 +7,6 @@ __pycache__/
 
 # Run outputs and logs
 artifacts/
+/artifacts
 logs/
+/logs

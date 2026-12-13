@@ -1,5 +1,7 @@
 # vllm-tenstorrent
 
+Use the [`tenstorrent` skill](https://github.com/Stanley5249/tt-skills/blob/main/skills/tenstorrent/SKILL.md) for device access, profiling and serving validation.
+
 ## Checks
 
 - `just ci` runs the format checks, ruff, pyrefly and the host tests in about 30 s. The tests need a cached Gemma 4 tokenizer but no device.
@@ -19,3 +21,8 @@ Use Pydantic for parsing, validation, and defaults. Declare every third-party pa
 ## Upstream reuse
 
 Prefer vLLM's and xgrammar's helpers over local copies, such as `xgrammar.apply_token_bitmask_inplace` for grammar masks. Keep a compatibility shim small, and note the upstream change that lets it go.
+
+## Documentation
+
+- Review changed prose with `unslop` when available.
+- Keep raw benchmark runs under `artifacts/`. Record the revision, command, conditions and comparison in [performance results](docs/performance.md). Keep model-specific evidence in the model package.
