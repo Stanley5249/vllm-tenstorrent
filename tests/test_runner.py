@@ -42,36 +42,36 @@ def config(drafts: int = 0) -> VllmConfig:
     )
 
 
-def new(
-    req_id: str, prompt: list[int], block: int, params: SamplingParams | None = None
-) -> NewRequestData:
-    return NewRequestData(
-        req_id=req_id,
-        prompt_token_ids=prompt,
-        mm_features=[],
-        sampling_params=params or SamplingParams(temperature=0, max_tokens=8),
-        pooling_params=None,
-        block_ids=([block],),
-        num_computed_tokens=0,
-        lora_request=None,
-        prefill_token_ids=prompt,
-    )
-
-
-def step(
-    reqs: list[NewRequestData], finished: set[str] | None = None
+def prefill(
+    params: SamplingParams | None = None,
+    *,
+    prompt: list[int] | None = None,
+    block: int = 1,
 ) -> SchedulerOutput:
-    scheduled = {r.req_id: len(r.prefill_token_ids) for r in reqs}
-    return SchedulerOutput(
-        scheduled_new_reqs=reqs,
-        scheduled_cached_reqs=CachedRequestData.make_empty(),
-        num_scheduled_tokens=scheduled,
-        total_num_scheduled_tokens=sum(scheduled.values()),
-        scheduled_spec_decode_tokens={},
-        scheduled_encoder_inputs={},
-        finished_req_ids=finished or set(),
-        free_encoder_mm_hashes=[],
+    if prompt is None:
+        prompt = list(range(10, 18))
+    out = SchedulerOutput.make_empty()
+    out.scheduled_new_reqs.append(
+        NewRequestData(
+            req_id="a",
+            prompt_token_ids=prompt,
+            mm_features=[],
+            sampling_params=params or SamplingParams(temperature=0, max_tokens=8),
+            pooling_params=None,
+            block_ids=([block],),
+            num_computed_tokens=0,
+            lora_request=None,
+            prefill_token_ids=prompt,
+        )
     )
+    out.num_scheduled_tokens["a"] = out.total_num_scheduled_tokens = len(prompt)
+    return out
+
+
+def finish() -> SchedulerOutput:
+    out = SchedulerOutput.make_empty()
+    out.finished_req_ids.add("a")
+    return out
 
 
 def fresh_runner() -> Runner:
@@ -91,48 +91,43 @@ def test_a_continuation_reuses_the_slot_and_ignores_late_tokens() -> None:
     runner = fresh_runner()
 
     first = list(range(10, 18))
-    assert runner.execute(step([new("a", first, 1)])) is None
+    assert runner.execute(prefill(prompt=first)) is None
     stale = sample_async(runner)  # a device token, not read yet
 
     # vLLM re-admits a streaming continuation under the same id.
     longer = [*first, 99, 30, 31]
-    assert runner.execute(step([new("a", longer, 2)])) is None
+    assert runner.execute(prefill(prompt=longer, block=2)) is None
     sample_async(runner)
     assert runner.free_slots == []
     stale.get_output()
     assert runner.requests["a"].tokens[: len(longer)].tolist() == longer
 
-    runner.update(step([], finished={"a"}))
+    runner.update(finish())
     assert runner.free_slots == [0]
 
 
-def decode(req_id: str, computed: int, drafts: tuple[int, ...] = ()) -> SchedulerOutput:
-    cached = CachedRequestData(
-        req_ids=[req_id],
+def decode(computed: int, drafts: tuple[int, ...] = ()) -> SchedulerOutput:
+    out = SchedulerOutput.make_empty()
+    out.scheduled_cached_reqs = CachedRequestData(
+        req_ids=["a"],
         new_token_ids=[[]],
         new_block_ids=[None],
         num_computed_tokens=[computed],
         num_output_tokens=[computed - 7],
     )
-    return SchedulerOutput(
-        scheduled_new_reqs=[],
-        scheduled_cached_reqs=cached,
-        num_scheduled_tokens={req_id: 1 + len(drafts)},
-        total_num_scheduled_tokens=1 + len(drafts),
-        scheduled_spec_decode_tokens={req_id: list(drafts)} if drafts else {},
-        scheduled_encoder_inputs={},
-        finished_req_ids=set(),
-        free_encoder_mm_hashes=[],
-    )
+    out.num_scheduled_tokens["a"] = out.total_num_scheduled_tokens = 1 + len(drafts)
+    if drafts:
+        out.scheduled_spec_decode_tokens["a"] = list(drafts)
+    return out
 
 
 def test_resolved_outputs_are_not_kept_alive_by_later_steps() -> None:
     runner = fresh_runner()
-    runner.execute(step([new("a", list(range(10, 18)), 1)]))
+    runner.execute(prefill())
     previous = sample_async(runner)
     first = weakref.ref(previous)
     for computed in range(8, 14):
-        runner.execute(decode("a", computed))
+        runner.execute(decode(computed))
         current = sample_async(runner)
         previous.get_output()  # the engine reads step N after submitting N+1
         previous = current
@@ -164,7 +159,7 @@ def test_speculative_acceptance_and_rejection_keep_request_history() -> None:
             return SpecStepOutput([[22]], [[23]])
 
     runner = Runner(cfg, SpecModel(cfg))
-    runner.execute(step([new("a", list(range(10, 18)), 1)]))
+    runner.execute(prefill())
     assert sample_speculative(runner) == [[18]]
     drafts = runner.take_draft_token_ids()
     assert drafts is not None
@@ -172,7 +167,7 @@ def test_speculative_acceptance_and_rejection_keep_request_history() -> None:
     assert runner.take_draft_token_ids() is None
 
     for computed, draft, expected in [(8, 19, [19, 20]), (10, 21, [22])]:
-        runner.execute(decode("a", computed, (draft,)))
+        runner.execute(decode(computed, (draft,)))
         assert sample_speculative(runner) == [expected]
     assert runner.requests["a"].tokens[:12].tolist() == [*range(10, 21), 22]
     drafts = runner.take_draft_token_ids()
@@ -201,15 +196,9 @@ def test_sampled_rows_are_verified_on_the_host() -> None:
             return [[31]]
 
     runner = Runner(cfg, SpecModel(cfg))
-    sampled = new(
-        "a",
-        list(range(10, 18)),
-        1,
-        SamplingParams(temperature=1.0, seed=3, max_tokens=8),
-    )
-    runner.execute(step([sampled]))
+    runner.execute(prefill(SamplingParams(temperature=1.0, seed=3, max_tokens=8)))
     assert sample_speculative(runner) == [[30]]
-    runner.execute(decode("a", 8, (31,)))
+    runner.execute(decode(8, (31,)))
     assert sample_speculative(runner) == [[31, 30]]
     assert finished == [([0], [[30]]), ([0], [[31, 30]])]
     drafts = runner.take_draft_token_ids()
@@ -233,13 +222,7 @@ def test_a_speculative_model_samples_rows_within_its_top_k() -> None:
             return SpecStepOutput([[30]], [[31]])
 
     runner = Runner(cfg, SpecModel(cfg))
-    sampled = new(
-        "a",
-        list(range(10, 18)),
-        1,
-        SamplingParams(temperature=1.0, top_k=20, max_tokens=8),
-    )
-    runner.execute(step([sampled]))
+    runner.execute(prefill(SamplingParams(temperature=1.0, top_k=20, max_tokens=8)))
     assert sample_speculative(runner) == [[30]]
     assert seen == [(False, 20)]
 
@@ -260,17 +243,13 @@ def test_async_steps_verify_the_models_own_drafts() -> None:
             return SpecStepOutput([[8, 9, 2]], [[3, 4]])  # 2 is the stop token
 
     runner = Runner(cfg, SpecModel(cfg))
-    prompt = new(
-        "a",
-        list(range(10, 18)),
-        1,
-        SamplingParams(temperature=0, max_tokens=50, stop_token_ids=[2]),
+    runner.execute(
+        prefill(SamplingParams(temperature=0, max_tokens=50, stop_token_ids=[2]))
     )
-    runner.execute(step([prompt]))
     assert sample_speculative(runner) == [[18]]
     # vLLM counts every draft as accepted and sends placeholders.
     for computed in (8, 11, 14):
-        runner.execute(decode("a", computed, (-1, -1)))
+        runner.execute(decode(computed, (-1, -1)))
         tokens = sample_speculative(runner)
     assert seen == [(0, []), (8, [19, 20]), (10, [8, 9])]
     assert tokens == [[]]  # the request had stopped at token 2
@@ -300,12 +279,12 @@ class Recorder:
 
 def run(runner: Runner) -> list[list[int]]:
     """One 8-token prefill and two decode steps; the tokens each step sampled."""
-    runner.execute(step([new("a", list(range(10, 18)), 1)]))
+    runner.execute(prefill())
     outputs = [sample_async(runner)]
     for computed in (8, 9):
-        runner.execute(decode("a", computed))
+        runner.execute(decode(computed))
         outputs.append(sample_async(runner))
-    runner.update(step([], finished={"a"}))
+    runner.update(finish())
     return [o.get_output().sampled_token_ids[0] for o in outputs]
 
 
