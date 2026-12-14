@@ -3,7 +3,7 @@
 It follows Model Runner V2's split: persistent per-request state that a request
 keeps from admission to finish or preemption (a preempted request comes back as
 new), a step input gathered from that state, and sampling deferred to
-`sample_tokens`, which returns an output that resolves device tokens lazily so
+`sample_tokens`, which defers reading device tokens so
 the engine can schedule and submit the next step first.
 
 With async scheduling and drafts, vLLM schedules a step before it has read the
@@ -19,10 +19,10 @@ take the token from its own device state.
 """
 
 import random
-from collections.abc import Callable  # noqa: TC003 - a dataclass field type
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
-from typing import cast, override
+from typing import cast
 
 import numpy as np
 import numpy.typing as npt
@@ -84,73 +84,43 @@ class _Step:
     index: int  # the runner's step count, as in its Tracy zones
 
 
+@dataclass
 class AsyncOutput(AsyncModelRunnerOutput):
-    """A step's output whose device-sampled tokens are read on first use."""
+    """A step output whose device-sampled tokens are read on first use.
 
-    def __init__(
-        self,
-        step: _Step,
-        tokens: list[list[int]],
-        device_rows: list[int],
-        logprobs: LogprobsLists | None,
-    ) -> None:
-        # Only what resolving needs, not the step: its batch holds readers of
-        # earlier outputs, which would chain every step of a long decode.
-        self.req_ids = step.req_ids
-        self.step_index = step.index
-        self.tokens = tokens
-        # (row, request, position of its token)
-        self._writes: list[tuple[int, Request, int]] = [
-            (i, step.reqs[i], step.reqs[i].num_tokens) for i in device_rows
-        ]
-        self._read = step.output.device_tokens if device_rows else None
-        self.logprobs = logprobs
-        self._output: ModelRunnerOutput | None = None
+    It keeps only the writes it owes, not the step: a step's batch holds
+    readers of earlier outputs, which would chain every step of a decode.
+    """
 
-    def resolve(self) -> ModelRunnerOutput:
-        if self._output is None:
-            if self._read is not None:
-                with tracing.zone("runner.read_tokens", self._label):
-                    values = self._read()
-                for i, req, pos in self._writes:
-                    token = int(values[i])
-                    self.tokens[i] = [token]
-                    # A finished or replaced request is no longer in the
-                    # runner; writing to it is harmless.
-                    req.tokens[pos] = token
-                    if req.pending is not None and req.pending[0] is self:
-                        req.pending = None
-            self._read = None
-            self._writes.clear()
-            self._output = ModelRunnerOutput(
-                req_ids=self.req_ids,
-                sampled_token_ids=self.tokens,
-                logprobs=self.logprobs,
-            )
-        return self._output
+    output: ModelRunnerOutput
+    step_index: int
+    read: Callable[[], torch.Tensor] | None
+    writes: list[tuple[int, Request, int]] = field(default_factory=list)
+
+    def get_output(self) -> ModelRunnerOutput:
+        if self.read is not None:
+            with tracing.zone("runner.read_tokens", self._label):
+                values = self.read()
+            for i, req, pos in self.writes:
+                token = int(values[i])
+                self.output.sampled_token_ids[i] = [token]
+                # A finished or replaced request is no longer in the
+                # runner; writing to it is harmless.
+                req.tokens[pos] = token
+                if req.pending is not None and req.pending[0] is self:
+                    req.pending = None
+            self.read = None
+            self.writes.clear()
+        return self.output
 
     def _label(self) -> str:
         return f"step {self.step_index}"
 
     def token(self, row: int) -> int:
-        return self.resolve().sampled_token_ids[row][0]
-
-    def get_output(self) -> ModelRunnerOutput:
-        return self.resolve()
+        return self.get_output().sampled_token_ids[row][0]
 
     def get_kv_connector_output(self) -> KVConnectorOutput | None:
         return None
-
-
-class SpecAsyncOutput(AsyncOutput):
-    """An already-resolved speculative step with the normal output interface."""
-
-    def __init__(self, output: ModelRunnerOutput) -> None:
-        self.resolved_output = output
-
-    @override
-    def resolve(self) -> ModelRunnerOutput:
-        return self.resolved_output
 
 
 class Runner:
@@ -363,13 +333,13 @@ class Runner:
             device_sampling=device,
         )
 
-    def sample(self, grammar: GrammarOutput | None) -> AsyncOutput:
+    def sample(self, grammar: GrammarOutput | None) -> ModelRunnerOutput | AsyncOutput:
         with tracing.zone("runner.sample", self._label):
+            if self.max_drafts:
+                return self._sample_speculative(grammar)
             return self._sample(grammar)
 
-    def _sample(self, grammar: GrammarOutput | None) -> AsyncOutput:
-        if self.max_drafts:
-            return self._sample_speculative(grammar)
+    def _sample(self, grammar: GrammarOutput | None) -> ModelRunnerOutput | AsyncOutput:
         step, self.step = self.step, None
         if step is None:
             raise RuntimeError("sample_tokens without a submitted step")
@@ -391,25 +361,30 @@ class Runner:
         device_rows = [
             i for i in range(batch.num_rows) if batch.sample[i] and i not in logit_rows
         ]
-        if device_rows and out.device_tokens is None:
+        result = ModelRunnerOutput(
+            req_ids=step.req_ids, sampled_token_ids=tokens, logprobs=logprobs
+        )
+        if not device_rows:
+            return result
+        if out.device_tokens is None:
             raise RuntimeError("the model sampled no row on the device")
-        output = AsyncOutput(step, tokens, device_rows, logprobs)
+        output = AsyncOutput(result, step.index, out.device_tokens)
         for i in device_rows:
             req = step.reqs[i]
+            output.writes.append((i, req, req.num_tokens))
             req.pending = (output, i)
             req.num_tokens += 1
         return output
 
-    def _sample_speculative(self, grammar: GrammarOutput | None) -> AsyncOutput:
+    def _sample_speculative(self, grammar: GrammarOutput | None) -> ModelRunnerOutput:
         pending, self.spec_step = self.spec_step, None
         stopped = self.stopped_ids
         self.stopped_ids = []
         if pending is None:
             if not stopped:
                 raise RuntimeError("sample_tokens without a submitted step")
-            empty: list[list[int]] = [[] for _ in stopped]
-            return SpecAsyncOutput(
-                ModelRunnerOutput(req_ids=stopped, sampled_token_ids=empty)
+            return ModelRunnerOutput(
+                req_ids=stopped, sampled_token_ids=[[] for _ in stopped]
             )
         step, drafts, result = pending
         tokens, next_drafts = list(result.sampled_tokens), list(result.draft_tokens)
@@ -426,12 +401,12 @@ class Runner:
         self.drafts = DraftTokenIds(
             req_ids=req_ids, draft_token_ids=next_drafts + [[] for _ in stopped]
         )
-        output = ModelRunnerOutput(
+        tokens.extend([] for _ in stopped)
+        return ModelRunnerOutput(
             req_ids=req_ids,
-            sampled_token_ids=tokens + [[] for _ in stopped],
-            logprobs=_spec_logprobs(tokens + [[] for _ in stopped], logprobs),
+            sampled_token_ids=tokens,
+            logprobs=_spec_logprobs(tokens, logprobs),
         )
-        return SpecAsyncOutput(output)
 
     def _verify_on_host(
         self,
@@ -525,7 +500,7 @@ class Runner:
         # are off, but its history must still be complete.
         for r in reqs:
             if r.pending is not None:
-                r.pending[0].resolve()
+                r.pending[0].get_output()
         masks: dict[str, npt.NDArray[np.int32]] = {}
         if grammar is not None:
             for j, req_id in enumerate(grammar.structured_output_request_ids):

@@ -15,6 +15,7 @@ from vllm.v1.core.sched.output import (
     NewRequestData,
     SchedulerOutput,
 )
+from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
 from vllm_tenstorrent import tracing
 from vllm_tenstorrent.model import Batch, SpecStepOutput
@@ -83,17 +84,23 @@ def fresh_runner() -> Runner:
     return Runner(cfg, model)
 
 
+def sample_async(runner: Runner) -> AsyncModelRunnerOutput:
+    output = runner.sample(None)
+    assert isinstance(output, AsyncModelRunnerOutput)
+    return output
+
+
 def test_a_continuation_reuses_the_slot_and_ignores_late_tokens() -> None:
     runner = fresh_runner()
 
     first = list(range(10, 18))
     assert runner.execute(step([new("a", first, 1)])) is None
-    stale = runner.sample(None)  # a device token, not read yet
+    stale = sample_async(runner)  # a device token, not read yet
 
     # vLLM re-admits a streaming continuation under the same id.
     longer = [*first, 99, 30, 31]
     assert runner.execute(step([new("a", longer, 2)])) is None
-    runner.sample(None)
+    sample_async(runner)
     assert runner.free_slots == []
     stale.get_output()
     assert runner.requests["a"].tokens[: len(longer)].tolist() == longer
@@ -125,15 +132,21 @@ def decode(req_id: str, computed: int, drafts: tuple[int, ...] = ()) -> Schedule
 def test_resolved_outputs_are_not_kept_alive_by_later_steps() -> None:
     runner = fresh_runner()
     runner.execute(step([new("a", list(range(10, 18)), 1)]))
-    previous = runner.sample(None)
+    previous = sample_async(runner)
     first = weakref.ref(previous)
     for computed in range(8, 14):
         runner.execute(decode("a", computed))
-        current = runner.sample(None)
+        current = sample_async(runner)
         previous.get_output()  # the engine reads step N after submitting N+1
         previous = current
     gc.collect()
     assert first() is None
+
+
+def sample_speculative(runner: Runner) -> list[list[int]]:
+    output = runner.sample(None)
+    assert isinstance(output, ModelRunnerOutput)
+    return output.sampled_token_ids
 
 
 def test_speculative_acceptance_and_rejection_keep_request_history() -> None:
@@ -155,7 +168,7 @@ def test_speculative_acceptance_and_rejection_keep_request_history() -> None:
 
     runner = Runner(cfg, SpecModel(cfg))
     runner.execute(step([new("a", list(range(10, 18)), 1)]))
-    assert runner.sample(None).get_output().sampled_token_ids == [[18]]
+    assert sample_speculative(runner) == [[18]]
     drafts = runner.take_draft_token_ids()
     assert drafts is not None
     assert drafts.draft_token_ids == [[19]]
@@ -163,7 +176,7 @@ def test_speculative_acceptance_and_rejection_keep_request_history() -> None:
 
     for computed, draft, expected in [(8, 19, [19, 20]), (10, 21, [22])]:
         runner.execute(decode("a", computed, (draft,)))
-        assert runner.sample(None).get_output().sampled_token_ids == [expected]
+        assert sample_speculative(runner) == [expected]
     assert runner.requests["a"].tokens[:12].tolist() == [*range(10, 21), 22]
     drafts = runner.take_draft_token_ids()
     assert drafts is not None
@@ -198,9 +211,9 @@ def test_sampled_rows_are_verified_on_the_host() -> None:
         SamplingParams(temperature=1.0, seed=3, max_tokens=8),
     )
     runner.execute(step([sampled]))
-    assert runner.sample(None).get_output().sampled_token_ids == [[30]]
+    assert sample_speculative(runner) == [[30]]
     runner.execute(decode("a", 8, (31,)))
-    assert runner.sample(None).get_output().sampled_token_ids == [[31, 30]]
+    assert sample_speculative(runner) == [[31, 30]]
     assert finished == [([0], [[30]]), ([0], [[31, 30]])]
     drafts = runner.take_draft_token_ids()
     assert drafts is not None
@@ -232,7 +245,7 @@ def test_a_speculative_model_samples_rows_within_its_top_k() -> None:
         SamplingParams(temperature=1.0, top_k=20, max_tokens=8),
     )
     runner.execute(step([sampled]))
-    assert runner.sample(None).get_output().sampled_token_ids == [[30]]
+    assert sample_speculative(runner) == [[30]]
     assert seen == [(False, 20)]
 
 
@@ -259,11 +272,11 @@ def test_async_steps_verify_the_models_own_drafts() -> None:
         SamplingParams(temperature=0, max_tokens=50, stop_token_ids=[2]),
     )
     runner.execute(step([prompt]))
-    assert runner.sample(None).get_output().sampled_token_ids == [[18]]
+    assert sample_speculative(runner) == [[18]]
     # vLLM counts every draft as accepted and sends placeholders.
     for computed in (8, 11, 14):
         runner.execute(decode("a", computed, (-1, -1)))
-        tokens = runner.sample(None).get_output().sampled_token_ids
+        tokens = sample_speculative(runner)
     assert seen == [(0, []), (8, [19, 20]), (10, [8, 9])]
     assert tokens == [[]]  # the request had stopped at token 2
     assert runner.requests["a"].tokens[:14].tolist() == [*range(10, 20), 7, 8, 9, 2]
@@ -293,10 +306,10 @@ class Recorder:
 def run(runner: Runner) -> list[list[int]]:
     """One 8-token prefill and two decode steps; the tokens each step sampled."""
     runner.execute(step([new("a", list(range(10, 18)), 1)]))
-    outputs = [runner.sample(None)]
+    outputs = [sample_async(runner)]
     for computed in (8, 9):
         runner.execute(decode("a", computed))
-        outputs.append(runner.sample(None))
+        outputs.append(sample_async(runner))
     runner.update(step([], finished={"a"}))
     return [o.get_output().sampled_token_ids[0] for o in outputs]
 
