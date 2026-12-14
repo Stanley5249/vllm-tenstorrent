@@ -20,6 +20,16 @@ from vllm_tenstorrent.runner import Runner
 logger = init_logger(f"vllm.{__name__}")
 
 
+def _cleanup_cpu_torch(shutdown_ray: bool = False) -> None:
+    from vllm.distributed import cleanup_dist_env_and_memory
+
+    try:
+        cleanup_dist_env_and_memory(shutdown_ray=shutdown_ray)
+    except RuntimeError as error:
+        if str(error) != "Cannot access accelerator device when none is available.":
+            raise
+
+
 class TTWorker(WorkerBase):
     def __init__(
         self,
@@ -41,6 +51,13 @@ class TTWorker(WorkerBase):
 
     @override
     def init_device(self) -> None:
+        from vllm.v1.engine import core
+
+        # Remove when vLLM guards accelerator cache cleanup on CPU torch.
+        # Only replace EngineCore's import, leaving torch and distributed intact.
+        if not torch.accelerator.is_available():
+            core.cleanup_dist_env_and_memory = _cleanup_cpu_torch
+
         self.device = torch.device("cpu")
         set_random_seed(self.model_config.seed)
         spec = self.vllm_config.speculative_config

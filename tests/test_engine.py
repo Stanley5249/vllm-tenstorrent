@@ -300,3 +300,20 @@ def test_engine_core_gets_time_to_close_the_mesh(llm: LLM) -> None:
 
     del llm  # the platform has configured an engine
     assert get_engine_process_shutdown_timeout(0, None) == SHUTDOWN_WINDOW_S
+
+
+def test_engine_core_sigterm(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    from vllm.v1.engine.core_client import SyncMPClient
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    engine = make_llm()
+    client = engine.llm_engine.engine_core
+    assert isinstance(client, SyncMPClient)
+    capfd.readouterr()
+    client.shutdown()
+    captured = capfd.readouterr()
+    assert "signal=SIGTERM" in captured.out + captured.err
+    assert "Traceback" not in captured.err
