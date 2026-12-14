@@ -15,7 +15,7 @@ The new backend matches the old one within run-to-run noise. Mean of three runs 
 | 16 users, 128 in | 1284 ms | 1291 ms | 28.7 ms | 28.7 ms | 92.8 ms | 60.4 ms |
 | 16 users, 1024 in, sampled | 3687 ms | 3702 ms | 49.4 ms | 47.2 ms | 421 ms | 380 ms |
 
-`scripts/bench_agentic.py` runs multi-turn conversations of about 8K prompt tokens on a shared system prompt, the workload this backend is tuned for. With one client the new backend's TTFT is 0.634 s against 0.646 s, and TPOT is 10.9 ms on both. With four clients, three runs on each backend gave a mean TTFT of 1.10 s against 1.14 s, but runs on one server ranged by 44% (new) and 57% (old), so these runs do not resolve a difference at four clients.
+An agentic benchmark ran multi-turn conversations of about 8K prompt tokens on a shared system prompt, the workload this backend is tuned for. With one client the new backend's TTFT is 0.634 s against 0.646 s, and TPOT is 10.9 ms on both. With four clients, three runs on each backend gave a mean TTFT of 1.10 s against 1.14 s, but runs on one server ranged by 44% (new) and 57% (old), so these runs do not resolve a difference at four clients.
 
 The sampled row is from tt-models 830d604. The first run of that point had a broken decode warmup in the Gemma 4 adapter, which made multi-row device sampling draw wrong tokens; the tt-models record has the details.
 
@@ -31,10 +31,10 @@ The first version used vLLM's scheduler unchanged and had 3 to 8% worse TTFT at 
 
 ## Reproduce
 
-In a tt-models checkout that serves through this package, start `just serve-gemma4`, then:
+The old plugin and both benchmark scripts are gone, so the comparison can only be rerun from the commits that measured it. Check out tt-models [c681ca5](https://github.com/Stanley5249/tt-models/commit/c681ca5a94a5840f3a1d524520a1b8694e58a64c), which still has `scripts/serve/bench_tis.py`, and this repository at [477fabc](https://github.com/Stanley5249/vllm-tenstorrent/commit/477fabcf88a44089c5c3837969249de96d10e567), which still has `scripts/bench_agentic.py`. Start `just serve-gemma4`, then:
 
     pixi run python scripts/serve/bench_tis.py <label> c1-128-128-n8 c4-128-128-n32 c8-128-128-n64 c16-128-128-n64 c1-2048-128-n4 c16-1024-256-n32-sampled
     pixi run python <vllm-tenstorrent>/scripts/bench_agentic.py --label <label> --clients 1 --conversations 4
     pixi run python <vllm-tenstorrent>/scripts/bench_agentic.py --label <label> --clients 4 --conversations 8
 
-Keep the host idle: host-side test runs during a benchmark raised TPOT by 15% and made TTFT unusable in one attempt.
+Keep the host idle: host-side test runs during a benchmark raised TPOT by 15% and made TTFT unusable in one attempt. For current measurements, use tt-models' `scripts/suite.py`, whose Pi replays cover the agentic workload.

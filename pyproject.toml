@@ -67,7 +67,7 @@ default = ["dev"]
 
 [tool.pyrefly]
 preset = "strict"
-project-includes = ["src", "tests", "scripts"]
+project-includes = ["src", "tests"]
 replace-imports-with-any = ["ttnn", "ttnn.*"]
 
 [tool.pytest.ini_options]
@@ -93,7 +93,6 @@ ignore = [
 convention = "google"
 
 [tool.ruff.lint.per-file-ignores]
-"scripts/**" = ["D", "T201", "INP001", "S311"]
 "tests/**" = ["D", "INP001", "S101", "PLR2004", "SLF001"]
 
 [tool.ruff.format]
