@@ -17,7 +17,7 @@ from vllm_tenstorrent import device, scheduler, tracing
 from vllm_tenstorrent.model import MeshSpec, Model, resolve_model_class
 from vllm_tenstorrent.runner import Runner
 
-logger = init_logger(__name__)
+logger = init_logger(f"vllm.{__name__}")
 
 
 class TTWorker(WorkerBase):

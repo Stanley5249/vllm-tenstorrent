@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 else:
     ModelConfig = VllmConfig = EngineInput = PoolingParams = SamplingParams = object
 
-logger = init_logger(__name__)
+logger = init_logger(f"vllm.{__name__}")
 
 # Seconds EngineCore gets to close its mesh after vLLM asks it to stop.
 SHUTDOWN_WINDOW_S = 120

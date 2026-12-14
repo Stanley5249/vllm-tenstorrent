@@ -49,7 +49,7 @@ from vllm_tenstorrent.model import (
 )
 from vllm_tenstorrent.sampler import device_top_k
 
-logger = init_logger(__name__)
+logger = init_logger(f"vllm.{__name__}")
 
 
 @dataclass
