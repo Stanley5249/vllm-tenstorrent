@@ -1,6 +1,5 @@
 """Runner state for scheduler outputs that `LLM` cannot easily produce."""
 
-import dataclasses
 import gc
 import weakref
 from types import SimpleNamespace
@@ -8,6 +7,7 @@ from typing import cast
 
 import numpy as np
 import pytest
+import torch
 from vllm.config import VllmConfig
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import (
@@ -17,6 +17,7 @@ from vllm.v1.core.sched.output import (
 )
 
 from vllm_tenstorrent import tracing
+from vllm_tenstorrent.model import Batch, SpecStepOutput
 from vllm_tenstorrent.runner import Runner
 from vllm_tenstorrent.testing import FakeModel
 
@@ -37,12 +38,20 @@ def config(max_num_seqs: int) -> VllmConfig:
     )
 
 
-def new(req_id: str, prompt: list[int], block: int) -> NewRequestData:
+def spec_config(drafts: int) -> VllmConfig:
+    cfg = config(max_num_seqs=1)
+    cfg.speculative_config = SimpleNamespace(num_speculative_tokens=drafts)  # type: ignore[assignment]
+    return cfg
+
+
+def new(
+    req_id: str, prompt: list[int], block: int, params: SamplingParams | None = None
+) -> NewRequestData:
     return NewRequestData(
         req_id=req_id,
         prompt_token_ids=prompt,
         mm_features=[],
-        sampling_params=SamplingParams(temperature=0, max_tokens=8),
+        sampling_params=params or SamplingParams(temperature=0, max_tokens=8),
         pooling_params=None,
         block_ids=([block],),
         num_computed_tokens=0,
@@ -67,11 +76,15 @@ def step(
     )
 
 
-def test_a_continuation_reuses_the_slot_and_ignores_late_tokens() -> None:
+def fresh_runner() -> Runner:
     cfg = config(max_num_seqs=1)
     model = FakeModel(cfg)
     model.kv = np.full((4, BLOCK), -1, dtype=np.int64)
-    runner = Runner(cfg, model)
+    return Runner(cfg, model)
+
+
+def test_a_continuation_reuses_the_slot_and_ignores_late_tokens() -> None:
+    runner = fresh_runner()
 
     first = list(range(10, 18))
     assert runner.execute(step([new("a", first, 1)])) is None
@@ -89,7 +102,7 @@ def test_a_continuation_reuses_the_slot_and_ignores_late_tokens() -> None:
     assert runner.free_slots == [0]
 
 
-def decode(req_id: str, computed: int) -> SchedulerOutput:
+def decode(req_id: str, computed: int, drafts: tuple[int, ...] = ()) -> SchedulerOutput:
     cached = CachedRequestData(
         req_ids=[req_id],
         new_token_ids=[[]],
@@ -100,9 +113,9 @@ def decode(req_id: str, computed: int) -> SchedulerOutput:
     return SchedulerOutput(
         scheduled_new_reqs=[],
         scheduled_cached_reqs=cached,
-        num_scheduled_tokens={req_id: 1},
-        total_num_scheduled_tokens=1,
-        scheduled_spec_decode_tokens={},
+        num_scheduled_tokens={req_id: 1 + len(drafts)},
+        total_num_scheduled_tokens=1 + len(drafts),
+        scheduled_spec_decode_tokens={req_id: list(drafts)} if drafts else {},
         scheduled_encoder_inputs={},
         finished_req_ids=set(),
         free_encoder_mm_hashes=[],
@@ -110,10 +123,7 @@ def decode(req_id: str, computed: int) -> SchedulerOutput:
 
 
 def test_resolved_outputs_are_not_kept_alive_by_later_steps() -> None:
-    cfg = config(max_num_seqs=1)
-    model = FakeModel(cfg)
-    model.kv = np.full((4, BLOCK), -1, dtype=np.int64)
-    runner = Runner(cfg, model)
+    runner = fresh_runner()
     runner.execute(step([new("a", list(range(10, 18)), 1)]))
     previous = runner.sample(None)
     first = weakref.ref(previous)
@@ -127,10 +137,7 @@ def test_resolved_outputs_are_not_kept_alive_by_later_steps() -> None:
 
 
 def test_speculative_acceptance_and_rejection_keep_request_history() -> None:
-    from vllm_tenstorrent.model import Batch, SpecStepOutput
-
-    cfg = config(max_num_seqs=1)
-    cfg.speculative_config = SimpleNamespace(num_speculative_tokens=1)  # type: ignore[assignment]
+    cfg = spec_config(1)
 
     class SpecModel(FakeModel):
         def execute_speculative(
@@ -155,11 +162,7 @@ def test_speculative_acceptance_and_rejection_keep_request_history() -> None:
     assert runner.take_draft_token_ids() is None
 
     for computed, draft, expected in [(8, 19, [19, 20]), (10, 21, [22])]:
-        out = decode("a", computed)
-        out.num_scheduled_tokens["a"] = 2
-        out.total_num_scheduled_tokens = 2
-        out.scheduled_spec_decode_tokens["a"] = [draft]
-        runner.execute(out)
+        runner.execute(decode("a", computed, (draft,)))
         assert runner.sample(None).get_output().sampled_token_ids == [expected]
     assert runner.requests["a"].tokens[:12].tolist() == [*range(10, 21), 22]
     drafts = runner.take_draft_token_ids()
@@ -168,14 +171,7 @@ def test_speculative_acceptance_and_rejection_keep_request_history() -> None:
 
 
 def test_sampled_rows_are_verified_on_the_host() -> None:
-    import dataclasses
-
-    import torch
-
-    from vllm_tenstorrent.model import Batch, SpecStepOutput
-
-    cfg = config(max_num_seqs=1)
-    cfg.speculative_config = SimpleNamespace(num_speculative_tokens=1)  # type: ignore[assignment]
+    cfg = spec_config(1)
     finished: list[tuple[list[int], list[list[int]]]] = []
 
     class SpecModel(FakeModel):
@@ -195,17 +191,15 @@ def test_sampled_rows_are_verified_on_the_host() -> None:
             return [[31]]
 
     runner = Runner(cfg, SpecModel(cfg))
-    sampled = dataclasses.replace(
-        new("a", list(range(10, 18)), 1),
-        sampling_params=SamplingParams(temperature=1.0, seed=3, max_tokens=8),
+    sampled = new(
+        "a",
+        list(range(10, 18)),
+        1,
+        SamplingParams(temperature=1.0, seed=3, max_tokens=8),
     )
     runner.execute(step([sampled]))
     assert runner.sample(None).get_output().sampled_token_ids == [[30]]
-    out = decode("a", 8)
-    out.num_scheduled_tokens["a"] = 2
-    out.total_num_scheduled_tokens = 2
-    out.scheduled_spec_decode_tokens["a"] = [31]
-    runner.execute(out)
+    runner.execute(decode("a", 8, (31,)))
     assert runner.sample(None).get_output().sampled_token_ids == [[31, 30]]
     assert finished == [([0], [[30]]), ([0], [[31, 30]])]
     drafts = runner.take_draft_token_ids()
@@ -214,12 +208,7 @@ def test_sampled_rows_are_verified_on_the_host() -> None:
 
 
 def test_a_speculative_model_samples_rows_within_its_top_k() -> None:
-    import dataclasses
-
-    from vllm_tenstorrent.model import Batch, SpecStepOutput
-
-    cfg = config(max_num_seqs=1)
-    cfg.speculative_config = SimpleNamespace(num_speculative_tokens=1)  # type: ignore[assignment]
+    cfg = spec_config(1)
     seen: list[tuple[bool, int]] = []
 
     class SpecModel(FakeModel):
@@ -236,9 +225,11 @@ def test_a_speculative_model_samples_rows_within_its_top_k() -> None:
             return SpecStepOutput([[30]], [[31]])
 
     runner = Runner(cfg, SpecModel(cfg))
-    sampled = dataclasses.replace(
-        new("a", list(range(10, 18)), 1),
-        sampling_params=SamplingParams(temperature=1.0, top_k=20, max_tokens=8),
+    sampled = new(
+        "a",
+        list(range(10, 18)),
+        1,
+        SamplingParams(temperature=1.0, top_k=20, max_tokens=8),
     )
     runner.execute(step([sampled]))
     assert runner.sample(None).get_output().sampled_token_ids == [[30]]
@@ -246,10 +237,7 @@ def test_a_speculative_model_samples_rows_within_its_top_k() -> None:
 
 
 def test_async_steps_verify_the_models_own_drafts() -> None:
-    from vllm_tenstorrent.model import Batch, SpecStepOutput
-
-    cfg = config(max_num_seqs=1)
-    cfg.speculative_config = SimpleNamespace(num_speculative_tokens=2)  # type: ignore[assignment]
+    cfg = spec_config(2)
     seen: list[tuple[int, list[int]]] = []
 
     class SpecModel(FakeModel):
@@ -264,21 +252,17 @@ def test_async_steps_verify_the_models_own_drafts() -> None:
             return SpecStepOutput([[8, 9, 2]], [[3, 4]])  # 2 is the stop token
 
     runner = Runner(cfg, SpecModel(cfg))
-    prompt = dataclasses.replace(
-        new("a", list(range(10, 18)), 1),
-        sampling_params=SamplingParams(
-            temperature=0, max_tokens=50, stop_token_ids=[2]
-        ),
+    prompt = new(
+        "a",
+        list(range(10, 18)),
+        1,
+        SamplingParams(temperature=0, max_tokens=50, stop_token_ids=[2]),
     )
     runner.execute(step([prompt]))
     assert runner.sample(None).get_output().sampled_token_ids == [[18]]
     # vLLM counts every draft as accepted and sends placeholders.
     for computed in (8, 11, 14):
-        out = decode("a", computed)
-        out.num_scheduled_tokens["a"] = 3
-        out.total_num_scheduled_tokens = 3
-        out.scheduled_spec_decode_tokens["a"] = [-1, -1]
-        runner.execute(out)
+        runner.execute(decode("a", computed, (-1, -1)))
         tokens = runner.sample(None).get_output().sampled_token_ids
     assert seen == [(0, []), (8, [19, 20]), (10, [8, 9])]
     assert tokens == [[]]  # the request had stopped at token 2
@@ -315,13 +299,6 @@ def run(runner: Runner) -> list[list[int]]:
         outputs.append(runner.sample(None))
     runner.update(step([], finished={"a"}))
     return [o.get_output().sampled_token_ids[0] for o in outputs]
-
-
-def fresh_runner() -> Runner:
-    cfg = config(max_num_seqs=1)
-    model = FakeModel(cfg)
-    model.kv = np.full((4, BLOCK), -1, dtype=np.int64)
-    return Runner(cfg, model)
 
 
 def test_zones_name_each_step_and_leave_tokens_unchanged(
