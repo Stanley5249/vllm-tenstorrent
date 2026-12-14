@@ -69,7 +69,12 @@ class TTWorker(WorkerBase):
         if self.mesh_spec is not None:
             logger.info("Opening a %s mesh", self.mesh_spec.shape)
             self.mesh = device.open_mesh(self.mesh_spec)
-            tracing.enable()
+            try:
+                tracing.enable()
+            except:
+                # EngineCore's cleanup guard starts after the executor exists.
+                self.shutdown()
+                raise
 
     @override
     def load_model(self, *, load_dummy_weights: bool = False) -> None:

@@ -59,7 +59,7 @@ Messages mark `request <id> scheduled: prompt <len>; computed <tokens>`, `reques
 
 With `TT_METAL_DEVICE_PROFILER=1`, the worker discards the device markers of warmup, and tt-metal reads the rest when the mesh closes. The device buffer holds a fixed number of markers per core, and tt-metal drops later markers and warns when it is full, so a long run keeps device data only for its start. The host zones cover the whole run.
 
-vLLM kills EngineCore when its shutdown timeout runs out, and the default for `--shutdown-timeout 0` is no wait. The platform sets `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS` to 120 unless it is set, so the worker can close the mesh and read the device profiler.
+vLLM kills EngineCore when its shutdown timeout runs out, and the default for `--shutdown-timeout 0` is no wait. The platform sets `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS` to 120 unless it is set, so the worker can close the mesh and read the device profiler. vLLM uses that window only with `--shutdown-timeout 0`, which aborts requests on SIGTERM. A drain timeout such as `--shutdown-timeout 60` replaces the window: vLLM kills EngineCore 60 s after SIGTERM, however long the drain took. The platform warns about a nonzero value.
 
 For long sessions, start with host zones. Use a short run for device profiling and check for dropped markers before comparing timings.
 

@@ -86,6 +86,7 @@ class TTPlatform(Platform):
         os.environ.setdefault(
             "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", str(SHUTDOWN_WINDOW_S)
         )
+        _check_shutdown(vllm_config)
 
         scheduler = vllm_config.scheduler_config
         if scheduler.scheduler_cls is None:
@@ -127,6 +128,25 @@ class TTPlatform(Platform):
             raise TypeError("only sampling requests are supported")
         if (reason := sampler.unsupported(params)) is not None:
             raise ValueError(reason)
+
+
+def _check_shutdown(config: VllmConfig) -> None:
+    """Warn when a drain timeout leaves the worker no time to close the mesh.
+
+    vLLM gives EngineCore the shutdown window only with --shutdown-timeout 0.
+    With a drain timeout, it kills EngineCore when the drain time runs out,
+    which can come before the worker closes the mesh.
+    """
+    if config.shutdown_timeout > 0:
+        logger.warning(
+            "--shutdown-timeout %d drains requests within the same %d s after "
+            "which vLLM kills EngineCore, so the worker may not close the mesh; "
+            "use --shutdown-timeout 0 to abort requests and keep the %s s "
+            "window of VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS",
+            config.shutdown_timeout,
+            config.shutdown_timeout,
+            os.environ.get("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS"),
+        )
 
 
 def _check_model(model: ModelConfig) -> None:

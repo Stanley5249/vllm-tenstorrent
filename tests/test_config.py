@@ -5,6 +5,7 @@ import pytest
 from pydantic import ValidationError
 from vllm.config import VllmConfig
 
+from vllm_tenstorrent import platform
 from vllm_tenstorrent.model import resolve_model_class
 from vllm_tenstorrent.testing import FakeModel
 
@@ -35,3 +36,25 @@ def test_unknown_keys_fail() -> None:
 def test_section_must_be_a_mapping() -> None:
     with pytest.raises(TypeError, match="mapping"):
         resolve_model_class(config(["model"]))
+
+
+def test_a_drain_timeout_replaces_the_shutdown_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.v1.engine.utils import get_engine_process_shutdown_timeout
+
+    monkeypatch.setenv("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "120")
+    assert get_engine_process_shutdown_timeout(0, 0) == 120
+    # vLLM's API server passes --shutdown-timeout as both budgets.
+    assert get_engine_process_shutdown_timeout(60, 60) == 60
+    warnings: list[tuple[object, ...]] = []
+
+    def warn(*args: object) -> None:
+        warnings.append(args)
+
+    monkeypatch.setattr(platform.logger, "warning", warn)
+    for timeout in (0, 60):
+        platform._check_shutdown(
+            cast("VllmConfig", SimpleNamespace(shutdown_timeout=timeout))
+        )
+    assert len(warnings) == 1
