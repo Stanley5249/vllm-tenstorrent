@@ -22,7 +22,7 @@ import random
 from collections.abc import Callable  # noqa: TC003 - a dataclass field type
 from dataclasses import dataclass, field
 from functools import partial
-from typing import override
+from typing import cast, override
 
 import numpy as np
 import numpy.typing as npt
@@ -45,6 +45,7 @@ from vllm_tenstorrent.model import (
     DeviceSampling,
     Model,
     SpecStepOutput,
+    SpeculativeModel,
     StepOutput,
 )
 from vllm_tenstorrent.sampler import device_top_k
@@ -269,13 +270,10 @@ class Runner:
                 raise RuntimeError("draft tokens exceed the model context")
             req.tokens[req.num_tokens : end] = torch.tensor(draft, dtype=torch.int32)
         batch = self._batch(reqs, scheduled, drafts)
-        execute = getattr(self.model, "execute_speculative", None)
-        if execute is None:
-            raise RuntimeError("the model does not support speculative decoding")
         with tracing.zone(
             "model.execute", lambda: describe(self.step_index, batch, drafts)
         ):
-            result: SpecStepOutput = execute(batch, drafts)
+            result = self._speculative().execute_speculative(batch, drafts)
         rows = len(reqs)
         if len(result.sampled_tokens) != rows or len(result.draft_tokens) != rows:
             raise RuntimeError(
@@ -292,6 +290,10 @@ class Runner:
             drafts,
             result,
         )
+
+    def _speculative(self) -> SpeculativeModel:
+        """The model, which the worker checked for the speculative hooks."""
+        return cast("SpeculativeModel", self.model)
 
     @staticmethod
     def _row_drafts(
@@ -414,8 +416,9 @@ class Runner:
         logprobs: dict[int, LogprobsLists] = {}
         if result.logit_rows:
             logprobs = self._verify_on_host(step, drafts, result, grammar, tokens)
-            finish = self.model.finish_speculative  # pyrefly: ignore [missing-attribute]
-            done = finish(result.logit_rows, [tokens[i] for i in result.logit_rows])
+            done = self._speculative().finish_speculative(
+                result.logit_rows, [tokens[i] for i in result.logit_rows]
+            )
             for i, nxt in zip(result.logit_rows, done, strict=True):
                 next_drafts[i] = nxt
         self._commit_speculative(step, drafts, tokens, next_drafts)

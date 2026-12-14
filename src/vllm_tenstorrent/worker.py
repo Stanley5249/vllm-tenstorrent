@@ -16,7 +16,12 @@ from vllm.v1.outputs import AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOu
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 from vllm_tenstorrent import device, scheduler, tracing
-from vllm_tenstorrent.model import MeshSpec, Model, resolve_model_class
+from vllm_tenstorrent.model import (
+    MeshSpec,
+    Model,
+    check_speculative,
+    resolve_model_class,
+)
 from vllm_tenstorrent.runner import Runner
 
 logger = init_logger(f"vllm.{__name__}")
@@ -84,10 +89,8 @@ class TTWorker(WorkerBase):
         install_stack_dumps()
         set_random_seed(self.model_config.seed)
         spec = self.vllm_config.speculative_config
-        if spec and spec.num_speculative_tokens > getattr(
-            self.model_cls, "max_drafts", 1
-        ):
-            raise ValueError("the model does not support the requested MTP depth")
+        if spec is not None:
+            check_speculative(self.model_cls, spec.num_speculative_tokens)
         self.mesh_spec = self.model_cls.mesh_spec(self.vllm_config)
         if self.mesh_spec is not None:
             logger.info("Opening a %s mesh", self.mesh_spec.shape)
@@ -106,10 +109,6 @@ class TTWorker(WorkerBase):
         try:
             with tracing.zone("worker.load_model"):
                 self.model = self.model_cls.load(self.vllm_config, self.mesh)
-            if self.vllm_config.speculative_config is not None and not callable(
-                getattr(self.model, "execute_speculative", None)
-            ):
-                raise ValueError("the model does not support speculative decoding")
             self.runner = Runner(self.vllm_config, self.model)
         except:
             # EngineCore's cleanup guard starts after the executor exists.

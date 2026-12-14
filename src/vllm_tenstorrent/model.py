@@ -180,19 +180,43 @@ class Model(Protocol):
         """Run one step. May return before device-sampled tokens are ready."""
         ...
 
-    # With speculative decoding, steps go through these two instead:
-    #
-    # execute_speculative(batch, drafts: list[list[int]]) -> SpecStepOutput runs a
-    # step whose row i verifies `drafts[i]`, the tokens after `starts[i]`.
-    #
-    # finish_speculative(rows: list[int], tokens: list[list[int]]) -> list[list[int]]
-    # commits the tokens the runner sampled for the logit rows of the last
-    # speculative step, the accepted drafts and one more token, and returns each
-    # row's next drafts.
-
     def close(self) -> None:
         """Release traces and buffers before the mesh closes."""
         ...
+
+
+class SpeculativeModel(Model, Protocol):
+    """A model that drafts and verifies tokens, for `--speculative-config`.
+
+    Its steps go through these two methods instead of `execute`.
+    """
+
+    max_drafts: ClassVar[int]  # the most drafts a step verifies per row
+
+    def execute_speculative(
+        self, batch: Batch, drafts: list[list[int]]
+    ) -> SpecStepOutput:
+        """Run a step whose row i verifies `drafts[i]`, the tokens after `starts[i]`."""
+        ...
+
+    def finish_speculative(
+        self, rows: list[int], tokens: list[list[int]]
+    ) -> list[list[int]]:
+        """Commit the tokens the runner sampled for the last step's logit rows.
+
+        `tokens[i]` holds the accepted drafts and one more token. Returns each
+        row's next drafts.
+        """
+        ...
+
+
+def check_speculative(model_cls: type[Model], drafts: int) -> None:
+    """Refuse a model class that cannot verify `drafts` tokens per step."""
+    hooks = ("execute_speculative", "finish_speculative")
+    if not all(callable(getattr(model_cls, name, None)) for name in hooks):
+        raise ValueError("the model does not support speculative decoding")
+    if drafts > getattr(model_cls, "max_drafts", 0):
+        raise ValueError("the model does not support the requested MTP depth")
 
 
 def _split_section(vllm_config: VllmConfig) -> tuple[dict[str, Any], dict[str, Any]]:
