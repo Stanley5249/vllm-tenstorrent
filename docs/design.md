@@ -61,6 +61,8 @@ With `TT_METAL_DEVICE_PROFILER=1`, the worker discards the device markers of war
 
 vLLM kills EngineCore when its shutdown timeout runs out, and the default for `--shutdown-timeout 0` is no wait. The platform sets `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS` to 120 unless it is set, so the worker can close the mesh and read the device profiler. vLLM uses that window only with `--shutdown-timeout 0`, which aborts requests on SIGTERM. A drain timeout such as `--shutdown-timeout 60` replaces the window: vLLM kills EngineCore 60 s after SIGTERM, however long the drain took. The platform warns about a nonzero value.
 
+A step that hangs on the device holds the GIL inside a ttnn call, so vLLM's `--watchdog-config` thread cannot run. The worker registers faulthandler instead: a fatal signal such as SIGBUS prints every thread's stack to the server log, and `kill -USR1 <EngineCore pid>` prints them without stopping the server. Check the log for the worker's "Send SIGUSR1" line first, because a worker without the handler exits on SIGUSR1. vLLM's `vllm:iteration_tokens_total_count` metric counts engine steps, prefill chunks included, so a client can tell a slow step from a stalled engine before it asks for the stacks.
+
 For long sessions, start with host zones. Use a short run for device profiling and check for dropped markers before comparing timings.
 
 ## Limitations
