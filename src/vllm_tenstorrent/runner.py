@@ -74,14 +74,19 @@ class Request:
 
 
 @dataclass
-class _Step:
+class _Step[T]:
     """A submitted step, from execute_model to sample_tokens."""
 
     req_ids: list[str]
     reqs: list[Request]
     batch: Batch
-    output: StepOutput
-    index: int  # the runner's step count, as in its Tracy zones
+    output: T
+
+
+@dataclass
+class _SpecStep(_Step[SpecStepOutput]):
+    drafts: list[list[int]]
+    stopped: list[str]
 
 
 @dataclass
@@ -128,16 +133,14 @@ class Runner:
         self.model = model
         self.vocab = vllm_config.model_config.get_vocab_size()
         self.max_model_len = vllm_config.model_config.max_model_len
-        self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
+        max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self.requests: dict[str, Request] = {}
-        self.free_slots = list(range(self.max_num_reqs - 1, -1, -1))
-        self.step: _Step | None = None
+        self.free_slots = list(range(max_num_reqs - 1, -1, -1))
+        self.step: _Step[StepOutput] | _SpecStep | ModelRunnerOutput | None = None
         spec = getattr(vllm_config, "speculative_config", None)
         self.max_drafts = spec.num_speculative_tokens if spec else 0
         self.device_top_k = device_top_k(model, self.max_drafts)
-        self.spec_step: tuple[_Step, list[list[int]], SpecStepOutput] | None = None
         self.drafts: DraftTokenIds | None = None
-        self.stopped_ids: list[str] = []  # of the submitted speculative step
         # The current step, counting from 0 the steps that schedule tokens, as
         # vLLM numbers its Iteration(N) logs.
         self.step_index = -1
@@ -206,35 +209,48 @@ class Runner:
         self.step_index += 1
         tracing.frame()
         with tracing.zone("runner.execute", self._label):
-            return self._execute(out)
+            self.step = self._execute(out)
+        return None
 
-    def _execute(self, out: SchedulerOutput) -> ModelRunnerOutput | None:
+    def _execute(
+        self, out: SchedulerOutput
+    ) -> _Step[StepOutput] | _SpecStep | ModelRunnerOutput:
         self.update(out)
         # Rows by slot: a request keeps its place among the rows that stay.
         req_ids = sorted(out.num_scheduled_tokens, key=lambda r: self.requests[r].slot)
-        reqs = [self.requests[r] for r in req_ids]
         if self.max_drafts:
             return self._execute_speculative(out, req_ids)
+        reqs = [self.requests[r] for r in req_ids]
         batch = self._batch(reqs, [out.num_scheduled_tokens[r] for r in req_ids])
         with tracing.zone("model.execute", lambda: describe(self.step_index, batch)):
             output = self.model.execute(batch)
-        self.step = _Step(req_ids, reqs, batch, output, self.step_index)
-        return None
+        return _Step(req_ids, reqs, batch, output)
 
-    def _execute_speculative(self, out: SchedulerOutput, all_ids: list[str]) -> None:
+    def _execute_speculative(
+        self, out: SchedulerOutput, all_ids: list[str]
+    ) -> _SpecStep | ModelRunnerOutput:
         # Async scheduling sends a step of a request that the last one finished.
-        self.stopped_ids = [r for r in all_ids if self.requests[r].stopped]
+        stopped = [r for r in all_ids if self.requests[r].stopped]
         req_ids = [r for r in all_ids if not self.requests[r].stopped]
         reqs = [self.requests[r] for r in req_ids]
         if not reqs:
-            self.spec_step = None
-            return
-        rows = [
-            self._row_drafts(out, r, req) for r, req in zip(req_ids, reqs, strict=True)
-        ]
-        drafts = [draft for draft, _ in rows]
-        scheduled = [count for _, count in rows]
-        for req, draft in zip(reqs, drafts, strict=True):
+            return ModelRunnerOutput(
+                req_ids=stopped, sampled_token_ids=[[] for _ in stopped]
+            )
+        drafts: list[list[int]] = []
+        scheduled: list[int] = []
+        for req_id, req in zip(req_ids, reqs, strict=True):
+            draft = out.scheduled_spec_decode_tokens.get(req_id, [])
+            count = out.num_scheduled_tokens[req_id]
+            if req.num_computed >= req.num_tokens - 1 > 0 and (
+                not draft or draft[0] < 0
+            ):
+                # Async scheduling counts all drafts as accepted and sends placeholders.
+                draft = req.drafts[: len(draft)]
+                req.num_computed = req.num_tokens - 1
+                count = 1 + len(draft)
+            drafts.append(draft)
+            scheduled.append(count)
             end = req.num_tokens + len(draft)
             if end > len(req.tokens):
                 raise RuntimeError("draft tokens exceed the model context")
@@ -249,35 +265,15 @@ class Runner:
             raise RuntimeError(
                 "the model returned the wrong number of speculative rows"
             )
-        logit_rows = set(result.logit_rows)
-        if not set(np.flatnonzero(batch.host_logits).tolist()) <= logit_rows:
-            raise RuntimeError("the model returned no logits for a host-sampled row")
+        _check_logit_rows(batch, result.logit_rows)
         for i, logits in zip(result.logit_rows, result.logits, strict=True):
-            if not batch.sample[i] or logits.shape != (len(drafts[i]) + 1, self.vocab):
+            if logits.shape != (len(drafts[i]) + 1, self.vocab):
                 raise RuntimeError("the model's logits do not match its logit rows")
-        self.spec_step = (
-            _Step(req_ids, reqs, batch, StepOutput([], None), self.step_index),
-            drafts,
-            result,
-        )
+        return _SpecStep(req_ids, reqs, batch, result, drafts, stopped)
 
     def _speculative(self) -> SpeculativeModel:
         """The model, which the worker checked for the speculative hooks."""
         return cast("SpeculativeModel", self.model)
-
-    @staticmethod
-    def _row_drafts(
-        out: SchedulerOutput, req_id: str, req: Request
-    ) -> tuple[list[int], int]:
-        """A row's drafts and scheduled tokens."""
-        draft = out.scheduled_spec_decode_tokens.get(req_id, [])
-        if req.num_computed >= req.num_tokens - 1 > 0 and (not draft or draft[0] < 0):
-            # A decode row: async scheduling counted the last step's drafts as
-            # accepted and sent placeholders for this one's.
-            draft = req.drafts[: len(draft)]
-            req.num_computed = req.num_tokens - 1
-            return draft, 1 + len(draft)
-        return draft, out.num_scheduled_tokens[req_id]
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         drafts, self.drafts = self.drafts, None
@@ -335,20 +331,20 @@ class Runner:
 
     def sample(self, grammar: GrammarOutput | None) -> ModelRunnerOutput | AsyncOutput:
         with tracing.zone("runner.sample", self._label):
-            if self.max_drafts:
-                return self._sample_speculative(grammar)
-            return self._sample(grammar)
+            step, self.step = self.step, None
+            if step is None:
+                raise RuntimeError("sample_tokens without a submitted step")
+            if isinstance(step, ModelRunnerOutput):
+                return step
+            if isinstance(step, _SpecStep):
+                return self._sample_speculative(step, grammar)
+            return self._sample(step, grammar)
 
-    def _sample(self, grammar: GrammarOutput | None) -> ModelRunnerOutput | AsyncOutput:
-        step, self.step = self.step, None
-        if step is None:
-            raise RuntimeError("sample_tokens without a submitted step")
+    def _sample(
+        self, step: _Step[StepOutput], grammar: GrammarOutput | None
+    ) -> ModelRunnerOutput | AsyncOutput:
         batch, out = step.batch, step.output
-        logit_rows = set(out.logit_rows)
-        if not all(batch.sample[i] for i in logit_rows):
-            raise RuntimeError("the model returned logits for a row that samples none")
-        if not set(np.flatnonzero(batch.host_logits).tolist()) <= logit_rows:
-            raise RuntimeError("the model returned no logits for a host-sampled row")
+        logit_rows = _check_logit_rows(batch, out.logit_rows)
         tokens: list[list[int]] = [[] for _ in step.req_ids]
         logprobs = None
         if out.logit_rows:
@@ -368,7 +364,7 @@ class Runner:
             return result
         if out.device_tokens is None:
             raise RuntimeError("the model sampled no row on the device")
-        output = AsyncOutput(result, step.index, out.device_tokens)
+        output = AsyncOutput(result, self.step_index, out.device_tokens)
         for i in device_rows:
             req = step.reqs[i]
             output.writes.append((i, req, req.num_tokens))
@@ -376,27 +372,20 @@ class Runner:
             req.num_tokens += 1
         return output
 
-    def _sample_speculative(self, grammar: GrammarOutput | None) -> ModelRunnerOutput:
-        pending, self.spec_step = self.spec_step, None
-        stopped = self.stopped_ids
-        self.stopped_ids = []
-        if pending is None:
-            if not stopped:
-                raise RuntimeError("sample_tokens without a submitted step")
-            return ModelRunnerOutput(
-                req_ids=stopped, sampled_token_ids=[[] for _ in stopped]
-            )
-        step, drafts, result = pending
+    def _sample_speculative(
+        self, step: _SpecStep, grammar: GrammarOutput | None
+    ) -> ModelRunnerOutput:
+        result, stopped = step.output, step.stopped
         tokens, next_drafts = list(result.sampled_tokens), list(result.draft_tokens)
         logprobs: dict[int, LogprobsLists] = {}
         if result.logit_rows:
-            logprobs = self._verify_on_host(step, drafts, result, grammar, tokens)
+            logprobs = self._verify_on_host(step, grammar, tokens)
             done = self._speculative().finish_speculative(
                 result.logit_rows, [tokens[i] for i in result.logit_rows]
             )
             for i, nxt in zip(result.logit_rows, done, strict=True):
                 next_drafts[i] = nxt
-        self._commit_speculative(step, drafts, tokens, next_drafts)
+        self._commit_speculative(step, tokens, next_drafts)
         req_ids = step.req_ids + stopped
         self.drafts = DraftTokenIds(
             req_ids=req_ids, draft_token_ids=next_drafts + [[] for _ in stopped]
@@ -410,13 +399,12 @@ class Runner:
 
     def _verify_on_host(
         self,
-        step: _Step,
-        drafts: list[list[int]],
-        result: SpecStepOutput,
+        step: _SpecStep,
         grammar: GrammarOutput | None,
         tokens: list[list[int]],
     ) -> dict[int, LogprobsLists]:
         """Sample the logit rows into `tokens`; returns the logprobs rows ask for."""
+        result = step.output
         stride = self.max_drafts + 1  # vLLM's grammar rows per request
         masks: dict[str, npt.NDArray[np.int32]] = {}
         if grammar is not None:
@@ -428,7 +416,7 @@ class Runner:
             mask = masks.get(step.req_ids[i])
             tokens[i], row_logprobs = sampler.verify(
                 logits,
-                drafts[i],
+                step.drafts[i],
                 req.sampling,
                 req.tokens[: req.num_tokens],
                 [None] * stride if mask is None else list(mask),
@@ -439,13 +427,12 @@ class Runner:
 
     def _commit_speculative(
         self,
-        step: _Step,
-        drafts: list[list[int]],
+        step: _SpecStep,
         tokens: list[list[int]],
         next_drafts: list[list[int]],
     ) -> None:
         """Check every row's result and append its tokens to the request."""
-        for i, (req, draft) in enumerate(zip(step.reqs, drafts, strict=True)):
+        for i, (req, draft) in enumerate(zip(step.reqs, step.drafts, strict=True)):
             got, nxt = tokens[i], next_drafts[i]
             if not step.batch.sample[i]:
                 if got or nxt:
@@ -489,7 +476,7 @@ class Runner:
 
     def _sample_host(
         self,
-        step: _Step,
+        step: _Step[StepOutput],
         logits: torch.Tensor,
         grammar: GrammarOutput | None,
         tokens: list[list[int]],
@@ -527,6 +514,15 @@ class Runner:
         values[rows] = row_logprobs.logprobs
         ranks[rows] = row_logprobs.sampled_token_ranks
         return LogprobsLists(ids, values, ranks)
+
+
+def _check_logit_rows(batch: Batch, rows: list[int]) -> set[int]:
+    logit_rows = set(rows)
+    if not all(batch.sample[i] for i in logit_rows):
+        raise RuntimeError("the model returned logits for a row that samples none")
+    if not set(np.flatnonzero(batch.host_logits).tolist()) <= logit_rows:
+        raise RuntimeError("the model returned no logits for a host-sampled row")
+    return logit_rows
 
 
 def _spec_logprobs(
