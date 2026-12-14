@@ -8,13 +8,14 @@ vocabulary-wide tensor ops.
 """
 
 import hashlib
-from dataclasses import dataclass, field
+import random
+from dataclasses import dataclass
 
 import numpy as np
 import numpy.typing as npt
 import torch
 import xgrammar as xgr
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import SamplingParams, SamplingType
 from vllm.v1.outputs import LogprobsLists
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 
@@ -45,11 +46,11 @@ class RowParams:
     prompt_len: int
     seed: int  # the request's seed, or a random one
     top_k: int  # -1 when top-k is off, also for top_k >= vocab
-    stop_ids: list[int] = field(default_factory=list)
+    stop_ids: list[int]
 
     @property
     def greedy(self) -> bool:
-        return self.params.temperature < _EPS
+        return self.params.sampling_type == SamplingType.GREEDY
 
     @property
     def num_logprobs(self) -> int:
@@ -57,9 +58,8 @@ class RowParams:
         return -1 if n is None else n
 
 
-def row_params(
-    params: SamplingParams, prompt_len: int, vocab: int, seed: int
-) -> RowParams:
+def row_params(params: SamplingParams, prompt_len: int, vocab: int) -> RowParams:
+    seed = params.seed if params.seed is not None else random.getrandbits(31)
     top_k = params.top_k if 0 < params.top_k < vocab else -1
     stop_ids = sorted(params.all_stop_token_ids) if params.min_tokens else []
     return RowParams(params, prompt_len, seed, top_k, stop_ids)
@@ -73,16 +73,6 @@ def generator(seed: int, position: int) -> torch.Generator:
     data = np.array([seed, position], dtype=np.int64).tobytes()
     digest = hashlib.blake2b(data, digest_size=8).digest()
     return torch.Generator().manual_seed(int.from_bytes(digest, "little") >> 1)
-
-
-def device_top_k(model: object, drafts: int) -> int:
-    """The largest top-k a model samples itself.
-
-    That is its `max_device_top_k`, and with drafts at least 1: a speculative
-    model always verifies greedy rows itself.
-    """
-    top_k = getattr(model, "max_device_top_k", 0)
-    return max(top_k, 1) if drafts else top_k
 
 
 def needs_host(row: RowParams, max_device_top_k: int) -> bool:

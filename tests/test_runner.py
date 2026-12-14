@@ -26,23 +26,20 @@ BLOCK = 16
 VOCAB = 1000
 
 
-def config(max_num_seqs: int) -> VllmConfig:
+def config(drafts: int = 0) -> VllmConfig:
     model = SimpleNamespace(get_vocab_size=lambda: VOCAB, max_model_len=64)
     return cast(
         "VllmConfig",
         SimpleNamespace(
             model_config=model,
-            scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+            scheduler_config=SimpleNamespace(max_num_seqs=1),
+            speculative_config=SimpleNamespace(num_speculative_tokens=drafts)
+            if drafts
+            else None,
             cache_config=SimpleNamespace(block_size=BLOCK),
             additional_config={},
         ),
     )
-
-
-def spec_config(drafts: int) -> VllmConfig:
-    cfg = config(max_num_seqs=1)
-    cfg.speculative_config = SimpleNamespace(num_speculative_tokens=drafts)  # type: ignore[assignment]
-    return cfg
 
 
 def new(
@@ -78,7 +75,7 @@ def step(
 
 
 def fresh_runner() -> Runner:
-    cfg = config(max_num_seqs=1)
+    cfg = config()
     model = FakeModel(cfg)
     model.kv = np.full((4, BLOCK), -1, dtype=np.int64)
     return Runner(cfg, model)
@@ -150,7 +147,7 @@ def sample_speculative(runner: Runner) -> list[list[int]]:
 
 
 def test_speculative_acceptance_and_rejection_keep_request_history() -> None:
-    cfg = spec_config(1)
+    cfg = config(drafts=1)
 
     class SpecModel(FakeModel):
         def execute_speculative(
@@ -184,7 +181,7 @@ def test_speculative_acceptance_and_rejection_keep_request_history() -> None:
 
 
 def test_sampled_rows_are_verified_on_the_host() -> None:
-    cfg = spec_config(1)
+    cfg = config(drafts=1)
     finished: list[tuple[list[int], list[list[int]]]] = []
 
     class SpecModel(FakeModel):
@@ -221,12 +218,10 @@ def test_sampled_rows_are_verified_on_the_host() -> None:
 
 
 def test_a_speculative_model_samples_rows_within_its_top_k() -> None:
-    cfg = spec_config(1)
+    cfg = config(drafts=1)
     seen: list[tuple[bool, int]] = []
 
     class SpecModel(FakeModel):
-        max_device_top_k = 64
-
         def execute_speculative(
             self, batch: Batch, drafts: list[list[int]]
         ) -> SpecStepOutput:
@@ -250,7 +245,7 @@ def test_a_speculative_model_samples_rows_within_its_top_k() -> None:
 
 
 def test_async_steps_verify_the_models_own_drafts() -> None:
-    cfg = spec_config(2)
+    cfg = config(drafts=2)
     seen: list[tuple[int, list[int]]] = []
 
     class SpecModel(FakeModel):

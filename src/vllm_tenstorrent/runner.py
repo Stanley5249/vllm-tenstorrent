@@ -18,7 +18,6 @@ the next step passes a reader of that token to the model, which may instead
 take the token from its own device state.
 """
 
-import random
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
@@ -48,7 +47,6 @@ from vllm_tenstorrent.model import (
     SpeculativeModel,
     StepOutput,
 )
-from vllm_tenstorrent.sampler import device_top_k
 
 logger = init_logger(f"vllm.{__name__}")
 
@@ -137,9 +135,12 @@ class Runner:
         self.requests: dict[str, Request] = {}
         self.free_slots = list(range(max_num_reqs - 1, -1, -1))
         self.step: _Step[StepOutput] | _SpecStep | ModelRunnerOutput | None = None
-        spec = getattr(vllm_config, "speculative_config", None)
+        spec = vllm_config.speculative_config
         self.max_drafts = spec.num_speculative_tokens if spec else 0
-        self.device_top_k = device_top_k(model, self.max_drafts)
+        # Speculative models always verify greedy rows themselves.
+        self.device_top_k = model.max_device_top_k
+        if self.max_drafts:
+            self.device_top_k = max(1, self.device_top_k)
         self.drafts: DraftTokenIds | None = None
         # The current step, counting from 0 the steps that schedule tokens, as
         # vLLM numbers its Iteration(N) logs.
@@ -159,8 +160,7 @@ class Runner:
             params = new.sampling_params
             if params is None:
                 raise RuntimeError("pooling models are not supported")
-            seed = params.seed if params.seed is not None else random.getrandbits(31)
-            row = sampler.row_params(params, new.prompt_len, self.vocab, seed)
+            row = sampler.row_params(params, new.prompt_len, self.vocab)
             # One more than the context: the last sampled token is never an input.
             tokens = torch.zeros(self.max_model_len + 1, dtype=torch.int32)
             n = len(new.prefill_token_ids)
