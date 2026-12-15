@@ -1,54 +1,55 @@
-"""Tracy annotations of the engine's steps.
+"""The engine's events on the flight recorder's timeline.
 
-A Tracy capture of EngineCore shows each step that schedules tokens as a
-frame with zones for the runner, the model call, host sampling and the wait
-for device tokens, alongside TTNN operations and
-the device timeline. Zone names carry the step's scheduler output, so the
-timeline shows what each step ran. docs/design.md#profiling lists them.
+tt-metal's flight recorder puts host and device work of one process on one
+clock. This module adds what only the engine knows: which requests a step ran,
+how long they waited, and what the scheduler did between steps.
+docs/design.md#profiling lists the events.
 
 The worker enables this when it opens a mesh, so host-only models and tests
-never import ttnn. With a ttnn build without Tracy the calls do nothing. With
-tt-metal's Tracy build and no capture attached, a zone costs about 0.1 µs.
+never import ttnn. Without `TT_METAL_FLIGHT_RECORDER`, or with a ttnn build
+that has no recorder, every call returns at once.
 """
 
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from typing import Any
 
-_profiler: Any = None  # ttnn's profiler bindings, once enabled
+_recorder: Any = None  # ttnn's recorder bindings, once enabled
+
+type Args = tuple[int, ...]
 
 
 def enable() -> None:
-    global _profiler  # noqa: PLW0603 - one switch per process
-    from ttnn._ttnn import profiler
+    global _recorder  # noqa: PLW0603 - one switch per process
+    from ttnn import _ttnn
 
-    _profiler = profiler
+    recorder = getattr(_ttnn, "flight_recorder", None)
+    _recorder = recorder if recorder is not None and recorder.enabled() else None
+
+
+def _padded(args: Args) -> list[int]:
+    return [*args, 0, 0, 0, 0][:4]
 
 
 @contextmanager
-def zone(kind: str, name: Callable[[], str] | None = None) -> Generator[None]:
-    """Record the block as a zone of `kind`, shown as `name()` when given.
-
-    Tracy groups zone statistics by `kind`; `name` labels one instance.
-    """
-    profiler = _profiler
-    if profiler is None:
+def span(
+    name: str, describe: Callable[[], tuple[Args, str]] | None = None
+) -> Generator[None]:
+    """Record the block. `describe` returns its numbers and text afterwards."""
+    recorder = _recorder
+    if recorder is None:
         yield
         return
-    profiler.start_tracy_zone(__file__, kind, 0)
+    start = recorder.now_ns()
     try:
         yield
     finally:
-        profiler.stop_tracy_zone(name() if name is not None else "")
+        end = recorder.now_ns()
+        args, text = describe() if describe is not None else ((), "")
+        recorder.span(name, start, end, _padded(args), text)
 
 
-def frame() -> None:
-    """Start a new Tracy frame: one engine step."""
-    if _profiler is not None:
-        _profiler.tracy_frame()
-
-
-def message(text: str) -> None:
-    """Add a Tracy message."""
-    if _profiler is not None:
-        _profiler.tracy_message(text)
+def instant(name: str, args: Args = (), text: str = "") -> None:
+    """Record a moment."""
+    if _recorder is not None:
+        _recorder.instant(name, _padded(args), text)

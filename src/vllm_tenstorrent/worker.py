@@ -106,7 +106,7 @@ class TTWorker(WorkerBase):
         if load_dummy_weights:
             raise ValueError("dummy weights are not supported")
         try:
-            with tracing.zone("worker.load_model"):
+            with tracing.span("worker.load_model"):
                 model = self.model_cls.load(self.vllm_config, self.mesh)
                 self._cleanup.callback(model.close)
             self.runner = Runner(self.vllm_config, model)
@@ -149,16 +149,8 @@ class TTWorker(WorkerBase):
 
     @override
     def compile_or_warm_up_model(self) -> CompilationTimes:
-        with tracing.zone("worker.warmup"):
+        with tracing.span("worker.warmup"):
             self._runner().model.warmup()
-        if self.mesh is not None and os.environ.get("TT_METAL_DEVICE_PROFILER") == "1":
-            # Warmup can fill the device profiler's buffer before the first
-            # request. tt-metal reads the buffer again when the mesh closes.
-            import ttnn
-
-            ttnn.DiscardDeviceProfiler(self.mesh)
-            tracing.message("warmup done: device profiler emptied")
-            logger.info("Discarded the device profiler's warmup markers")
         set_random_seed(self.model_config.seed)
         return CompilationTimes(language_model=0.0, encoder=0.0)
 

@@ -102,7 +102,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
 
     def get_output(self) -> ModelRunnerOutput:
         if self.read is not None:
-            with tracing.zone("runner.read_tokens", self._label):
+            with tracing.span("runner.read_tokens", self._number):
                 values = self.read()
             for i, req, pos in self.writes:
                 token = int(values[i])
@@ -116,8 +116,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
             self.writes.clear()
         return self.output
 
-    def _label(self) -> str:
-        return f"step {self.step_index}"
+    def _number(self) -> tuple[tuple[int, ...], str]:
+        return (self.step_index,), ""
 
     def token(self, row: int) -> int:
         return self.get_output().sampled_token_ids[row][0]
@@ -153,7 +153,7 @@ class Runner:
         for req_id in sorted(out.finished_req_ids | preempted):
             if self._remove(req_id):
                 reason = "preempted" if req_id in preempted else "released"
-                tracing.message(f"request {req_id} {reason}")
+                tracing.instant(f"request.{reason}", text=req_id)
         for new in out.scheduled_new_reqs:
             # A streaming-input continuation comes back under the same id.
             self._remove(new.req_id)
@@ -174,9 +174,15 @@ class Runner:
                 sampling=row,
                 host_sampled=sampler.needs_host(row, self.device_top_k),
             )
-            tracing.message(
-                f"request {new.req_id} scheduled: prompt {new.prompt_len}; "
-                f"computed {new.num_computed_tokens}"
+            tracing.instant(
+                "request.scheduled",
+                (
+                    self.requests[new.req_id].slot,
+                    new.prompt_len,
+                    new.num_computed_tokens,
+                    n,
+                ),
+                new.req_id,
             )
         cached = out.scheduled_cached_reqs
         for req_id, computed, new_blocks in zip(
@@ -199,16 +205,15 @@ class Runner:
 
     # -- execution ---------------------------------------------------------
 
-    def _label(self) -> str:
-        return f"step {self.step_index}"
+    def _number(self) -> tuple[tuple[int, ...], str]:
+        return (self.step_index,), ""
 
     def execute(self, out: SchedulerOutput) -> ModelRunnerOutput | None:
         if out.total_num_scheduled_tokens == 0:
             self.update(out)
             return EMPTY_MODEL_RUNNER_OUTPUT
         self.step_index += 1
-        tracing.frame()
-        with tracing.zone("runner.execute", self._label):
+        with tracing.span("runner.execute", self._number):
             self.step = self._execute(out)
         return None
 
@@ -222,7 +227,7 @@ class Runner:
             return self._execute_speculative(out, req_ids)
         reqs = [self.requests[r] for r in req_ids]
         batch = self._batch(reqs, [out.num_scheduled_tokens[r] for r in req_ids])
-        with tracing.zone("model.execute", lambda: describe(self.step_index, batch)):
+        with tracing.span("model.execute", lambda: describe(self.step_index, batch)):
             output = self.model.execute(batch)
         return _Step(req_ids, reqs, batch, output)
 
@@ -256,7 +261,7 @@ class Runner:
                 raise RuntimeError("draft tokens exceed the model context")
             req.tokens[req.num_tokens : end] = torch.tensor(draft, dtype=torch.int32)
         batch = self._batch(reqs, scheduled, drafts)
-        with tracing.zone(
+        with tracing.span(
             "model.execute", lambda: describe(self.step_index, batch, drafts)
         ):
             result = self._speculative().execute_speculative(batch, drafts)
@@ -330,7 +335,7 @@ class Runner:
         )
 
     def sample(self, grammar: GrammarOutput | None) -> ModelRunnerOutput | AsyncOutput:
-        with tracing.zone("runner.sample", self._label):
+        with tracing.span("runner.sample", self._number):
             step, self.step = self.step, None
             if step is None:
                 raise RuntimeError("sample_tokens without a submitted step")
@@ -553,24 +558,32 @@ def _spec_logprobs(
     return LogprobsLists(ids, values, ranks, cu)
 
 
-def describe(index: int, batch: Batch, drafts: list[list[int]] | None = None) -> str:
-    """What a step runs, as its model zone's name.
+def describe(
+    index: int, batch: Batch, drafts: list[list[int]] | None = None
+) -> tuple[tuple[int, ...], str]:
+    """What a step runs: its number, decode rows, prefill rows and prefill tokens.
 
-    A decode row samples after one token and its drafts; every other row is a
-    prefill chunk. Parts join with semicolons, because tracy-csvexport does not
-    quote commas.
+    The text lists `slot:start-end` for every row, with a `d` for a decode row,
+    which samples after one token and its drafts. Every other row is a prefill
+    chunk.
     """
     lengths = batch.ends - batch.starts
-    if drafts is None:
-        drafts = [[] for _ in range(batch.num_rows)]
-    draft_counts = np.array([len(d) for d in drafts], dtype=np.int32)
-    decode = batch.sample & (lengths == 1 + draft_counts)
-    parts = [
-        f"step {index}: {int(decode.sum())} decode",
-        f"{int((~decode).sum())} prefill ({int(lengths[~decode].sum())} tokens)",
-    ]
-    if draft_counts.any():
-        parts.append(f"{int(draft_counts.sum())} drafts")
-    if batch.host_logits.any():
-        parts.append(f"{int(batch.host_logits.sum())} host-sampled")
-    return "; ".join(parts)
+    counts = [len(d) for d in drafts] if drafts is not None else [0] * batch.num_rows
+    decode = batch.sample & (lengths == 1 + np.array(counts, dtype=np.int32))
+    rows = " ".join(
+        f"{slot}:{start}-{end}{'d' if is_decode else ''}"
+        for slot, start, end, is_decode in zip(
+            batch.slots.tolist(),
+            batch.starts.tolist(),
+            batch.ends.tolist(),
+            decode.tolist(),
+            strict=True,
+        )
+    )
+    decodes = int(decode.sum())
+    return (
+        index,
+        decodes,
+        batch.num_rows - decodes,
+        int(lengths[~decode].sum()),
+    ), rows

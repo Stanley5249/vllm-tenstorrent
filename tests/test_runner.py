@@ -257,24 +257,24 @@ def test_async_steps_verify_the_models_own_drafts() -> None:
 
 
 class Recorder:
-    """Records the calls `tracing` makes to ttnn's profiler bindings."""
+    """Keeps the events `tracing` sends to ttnn's recorder bindings."""
 
     def __init__(self) -> None:
-        self.events: list[tuple[str, str]] = []
-        self.open: list[str] = []
+        self.events: list[tuple[str, list[int], str]] = []
+        self.clock = 0
 
-    def start_tracy_zone(self, source: str, kind: str, line: int) -> None:
-        del source, line
-        self.open.append(kind)
+    def now_ns(self) -> int:
+        self.clock += 1
+        return self.clock
 
-    def stop_tracy_zone(self, name: str = "") -> None:
-        self.events.append((self.open.pop(), name))
+    def span(
+        self, name: str, start_ns: int, end_ns: int, args: list[int], text: str
+    ) -> None:
+        assert start_ns < end_ns
+        self.events.append((name, args, text))
 
-    def tracy_message(self, text: str) -> None:
-        self.events.append(("message", text))
-
-    def tracy_frame(self) -> None:
-        self.events.append(("frame", ""))
+    def instant(self, name: str, args: list[int], text: str) -> None:
+        self.events.append((name, args, text))
 
 
 def run(runner: Runner) -> list[list[int]]:
@@ -288,33 +288,29 @@ def run(runner: Runner) -> list[list[int]]:
     return [o.get_output().sampled_token_ids[0] for o in outputs]
 
 
-def test_zones_name_each_step_and_leave_tokens_unchanged(
+def test_events_describe_each_step_and_leave_tokens_unchanged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plain = run(fresh_runner())
     recorder = Recorder()
-    monkeypatch.setattr(tracing, "_profiler", recorder)
+    monkeypatch.setattr(tracing, "_recorder", recorder)
     traced = run(fresh_runner())
 
     assert traced == plain
-    assert recorder.open == []
     events = recorder.events
-    assert events[:5] == [
-        ("frame", ""),
-        ("message", "request a scheduled: prompt 8; computed 0"),
-        ("model.execute", "step 0: 0 decode; 1 prefill (8 tokens)"),
-        ("runner.execute", "step 0"),
-        ("runner.sample", "step 0"),
+    assert events[:4] == [
+        ("request.scheduled", [0, 8, 0, 8], "a"),
+        ("model.execute", [0, 0, 1, 8], "0:0-8"),
+        ("runner.execute", [0, 0, 0, 0], ""),
+        ("runner.sample", [0, 0, 0, 0], ""),
     ]
-    assert ("model.execute", "step 2: 1 decode; 0 prefill (0 tokens)") in events
+    assert ("model.execute", [2, 1, 0, 0], "0:9-10d") in events
     # FakeModel returns device tokens one step late; the next step reads them.
-    assert ("runner.read_tokens", "step 0") in events
-    assert ("message", "request a released") in events
-    assert events.count(("frame", "")) == 3
+    assert ("runner.read_tokens", [0, 0, 0, 0], "") in events
+    assert ("request.released", [0, 0, 0, 0], "a") in events
 
 
 def test_disabled_tracing_calls_nothing() -> None:
-    assert tracing._profiler is None
-    with tracing.zone("anything", lambda: pytest.fail("name built while disabled")):
-        tracing.frame()
-        tracing.message("ignored")
+    assert tracing._recorder is None
+    with tracing.span("anything", lambda: pytest.fail("described while disabled")):
+        tracing.instant("ignored")

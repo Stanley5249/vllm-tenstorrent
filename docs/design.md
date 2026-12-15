@@ -43,27 +43,29 @@ To move the pin, build the new revision with `VLLM_TARGET_DEVICE=empty VLLM_REQU
 
 ## Profiling
 
-The runner receives the scheduler output, so it can label each engine step with its batch. Capture the EngineCore process with Tracy and start the server with `--enable-logging-iteration-details` to compare frames with the vLLM log.
+Only the runner knows which requests a step ran, so it puts that on the same clock as the device's work. The worker enables [the events below](../src/vllm_tenstorrent/tracing.py) when it opens a mesh and `TT_METAL_FLIGHT_RECORDER` names a directory. They need a ttnn build with the [flight recorder](https://github.com/Stanley5249/tt-metal/blob/feat/flight-recorder-fork/fork/maintenance.md#flight-recorder). With any other build the calls return at once, and a host-only model never imports ttnn.
 
-The worker enables [Tracy annotations](../src/vllm_tenstorrent/tracing.py) when it opens a mesh. Each step that schedules tokens starts a frame. Read the batch and step number from the zone names.
+A span has a start and an end, and an instant has only a start. Each event carries up to four numbers and a text.
 
-| Zone | Name |
-| --- | --- |
-| `worker.load_model`, `worker.warmup` |  |
-| `runner.execute` | `step N`, one per frame |
-| `model.execute` | `step N: D decode; P prefill (T tokens)`, plus drafts and host-sampled rows |
-| `runner.sample` | `step N` |
-| `runner.read_tokens` | `step N`, the wait for that step's device tokens |
+| Event | Kind | Numbers | Text |
+| --- | --- | --- | --- |
+| `worker.load_model`, `worker.warmup` | span |  |  |
+| `scheduler.schedule` | span | running, waiting, KV cache use in parts per million |  |
+| `scheduler.update` | span |  |  |
+| `runner.execute`, `runner.sample` | span | step |  |
+| `model.execute` | span | step, decode rows, prefill rows, prefill tokens | `slot:start-end` for each row, with a `d` after a decode row |
+| `runner.read_tokens` | span | step, whose device tokens it waits for |  |
+| `request.arrived` | instant | prompt tokens | request id |
+| `request.scheduled` | instant | slot, prompt tokens, computed tokens, known tokens | request id |
+| `request.preempted`, `request.released` | instant |  | request id |
 
-Messages mark `request <id> scheduled: prompt <len>; computed <tokens>`, `request <id> preempted` and `request <id> released`. A request is released when the runner frees its slot, one step after it finished. `N` counts the steps that schedule tokens from 0, as do the `Iteration(N)` lines that `--enable-logging-iteration-details` logs. vLLM's `/metrics` and OTLP export cover request latencies. Without a capture each zone costs about 0.1 µs, and a host-only model never imports ttnn.
+Steps count from 0 and include only those that schedule tokens, as do the `Iteration(N)` lines of `--enable-logging-iteration-details`. A request is released when the runner frees its slot, one step after it finished. The request id contains the client's `X-Request-Id`, so a load generator can find its own requests.
 
-With `TT_METAL_DEVICE_PROFILER=1`, the worker discards the device markers of warmup, and tt-metal reads the rest when the mesh closes. The device buffer holds a fixed number of markers per core, and tt-metal drops later markers and warns when it is full, so a long run keeps device data only for its start. The host zones cover the whole run.
+vLLM's `/metrics` and OTLP export cover request latencies. Recording op times on the device added less than 1% to the time of three replayed loads of four coding agents on Gemma 4.
 
-vLLM kills EngineCore when its shutdown timeout runs out, and the default for `--shutdown-timeout 0` is no wait. The platform sets `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS` to 120 unless it is set, so the worker can close the mesh and read the device profiler. vLLM uses that window only with `--shutdown-timeout 0`, which aborts requests on SIGTERM. A drain timeout such as `--shutdown-timeout 60` replaces the window: vLLM kills EngineCore 60 s after SIGTERM, however long the drain took. The platform warns about a nonzero value.
+vLLM kills EngineCore when its shutdown timeout runs out, and the default for `--shutdown-timeout 0` is no wait. The platform sets `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS` to 120 unless it is set, so the worker can close the mesh and the recorder can read the last ops. vLLM uses that window only with `--shutdown-timeout 0`, which aborts requests on SIGTERM. A drain timeout such as `--shutdown-timeout 60` replaces the window: vLLM kills EngineCore 60 s after SIGTERM, however long the drain took. The platform warns about a nonzero value.
 
 A step that hangs on the device holds the GIL inside a ttnn call, so vLLM's `--watchdog-config` thread cannot run. The worker registers faulthandler instead: a fatal signal such as SIGBUS prints every thread's stack to the server log, and `kill -USR1 <EngineCore pid>` prints them without stopping the server. Check the log for the worker's "Send SIGUSR1" line first, because a worker without the handler exits on SIGUSR1. vLLM's `vllm:iteration_tokens_total_count` metric counts engine steps, prefill chunks included, so a client can tell a slow step from a stalled engine before it asks for the stacks.
-
-For long sessions, start with host zones. Use a short run for device profiling and check for dropped markers before comparing timings.
 
 ## Limitations
 

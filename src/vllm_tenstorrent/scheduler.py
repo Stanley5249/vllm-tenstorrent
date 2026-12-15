@@ -18,7 +18,7 @@ sends requests straight to the engine.
 """
 
 from math import lcm
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING, Any, override
 
 from vllm.config import SchedulerConfig
 from vllm.outputs import RequestError
@@ -27,9 +27,10 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import RequestStatus
 
-from vllm_tenstorrent import sampler
+from vllm_tenstorrent import sampler, tracing
 
 if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.request import Request
 
 
@@ -81,7 +82,25 @@ class _GridSplit(Scheduler):
         return max(end // self.grid * self.grid - start, 0)
 
     @override
+    def schedule(self, *args: Any, **kwargs: Any) -> "SchedulerOutput":
+        with tracing.span("scheduler.schedule", self._load):
+            return super().schedule(*args, **kwargs)
+
+    def _load(self) -> tuple[tuple[int, ...], str]:
+        """Running and waiting requests, and the KV cache use in parts per million."""
+        usage = self.kv_cache_manager.usage
+        return (len(self.running), len(self.waiting), int(usage * 1e6)), ""
+
+    @override
+    def update_from_output(self, *args: Any, **kwargs: Any) -> Any:
+        with tracing.span("scheduler.update"):
+            return super().update_from_output(*args, **kwargs)
+
+    @override
     def add_request(self, request: "Request") -> None:
+        tracing.instant(
+            "request.arrived", (request.num_prompt_tokens,), request.request_id
+        )
         params = request.sampling_params
         reason = None
         if request.request_id not in self.requests:
