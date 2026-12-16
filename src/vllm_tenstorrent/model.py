@@ -12,10 +12,10 @@ Pydantic model of its own keys in `config_type`. The worker validates both at
 startup, so an unknown key fails before the mesh opens.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from importlib.metadata import entry_points
-from typing import Any, ClassVar, Protocol, Self
+from typing import Any, ClassVar, Protocol, Self, runtime_checkable
 
 import numpy as np
 import numpy.typing as npt
@@ -183,6 +183,19 @@ class Model(Protocol):
 
     def close(self) -> None:
         """Release traces and buffers before the mesh closes."""
+        ...
+
+
+@runtime_checkable
+class PrefixBound(Protocol):
+    """A model with state that the KV blocks do not hold."""
+
+    def reusable_prefix(self, tokens: Sequence[int], limit: int) -> int:
+        """The longest prefix of at most `limit` tokens that the model can continue.
+
+        `limit` is a prefix cache hit of a request with these tokens. The scheduler
+        looks for a hit of the returned length instead, until both agree.
+        """
         ...
 
 

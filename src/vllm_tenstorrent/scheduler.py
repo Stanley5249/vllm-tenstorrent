@@ -12,26 +12,36 @@ The step budget (`--max-num-batched-tokens`, or `--max-num-scheduled-tokens`
 when set) then bounds the prefill tokens of a step on its own, with no
 separate long-prefill threshold.
 
+A model may hold state that no KV block holds, such as that of a recurrent layer.
+Then it can only continue some prefixes, and the subclass shortens a prefix cache
+hit to one of these (`PrefixBound`).
+
 The subclass also rejects requests the runner cannot serve. The Python
 frontend does that through `TTPlatform.validate_request`, but the Rust frontend
 sends requests straight to the engine.
 """
 
+from collections.abc import Callable
 from math import lcm
 from typing import TYPE_CHECKING, Any, override
 
 from vllm.config import SchedulerConfig
 from vllm.outputs import RequestError
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import RequestStatus
 
 from vllm_tenstorrent import sampler, tracing
+from vllm_tenstorrent.model import PrefixBound
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.request import Request
+
+
+Lookup = Callable[..., tuple[KVCacheBlocks, int, int]]
 
 
 def check_config(kv_cache: KVCacheConfig, config: SchedulerConfig) -> int:
@@ -56,11 +66,42 @@ def check_config(kv_cache: KVCacheConfig, config: SchedulerConfig) -> int:
     return grid
 
 
+# The model of this process, if it limits prefix cache hits. The worker sets it.
+_bounds: list[PrefixBound] = []
+
+
+def bind(model: object) -> None:
+    """Let the model limit prefix cache hits, if it wants to."""
+    _bounds[:] = [model] if isinstance(model, PrefixBound) else []
+
+
+def bounded(lookup: Lookup) -> Lookup:
+    """`KVCacheManager.get_computed_blocks` with hits that the model can continue."""
+
+    def look(
+        request: "Request", max_cache_hit_length: int | None = None
+    ) -> tuple[KVCacheBlocks, int, int]:
+        while True:
+            hit = lookup(request, max_cache_hit_length)
+            length = hit[1]
+            if not _bounds or length == 0:
+                return hit
+            allowed = _bounds[0].reusable_prefix(request.all_token_ids, length)
+            if allowed >= length:
+                return hit
+            max_cache_hit_length = allowed
+
+    return look
+
+
 class _GridSplit(Scheduler):
     def __init__(self, *args: object, **kwargs: object) -> None:
         super().__init__(*args, **kwargs)  # pyrefly: ignore[bad-argument-type]
         self.grid = check_config(self.kv_cache_config, self.scheduler_config)
         self.need_mamba_block_aligned_split = self.grid > 1
+        manager = self.kv_cache_manager
+        lookup = bounded(manager.get_computed_blocks)
+        manager.get_computed_blocks = lookup  # pyrefly: ignore[method-assign]
 
     @override
     def _mamba_block_aligned_split(

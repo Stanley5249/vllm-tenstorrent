@@ -109,6 +109,7 @@ class TTWorker(WorkerBase):
             with tracing.span("worker.load_model"):
                 model = self.model_cls.load(self.vllm_config, self.mesh)
                 self._cleanup.callback(model.close)
+            scheduler.bind(model)
             self.runner = Runner(self.vllm_config, model)
         except:
             # EngineCore's cleanup guard starts after the executor exists.

@@ -17,7 +17,7 @@ from vllm.v1.core.sched.output import (
 )
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
-from vllm_tenstorrent import tracing
+from vllm_tenstorrent import scheduler, tracing
 from vllm_tenstorrent.model import Batch, SpecStepOutput
 from vllm_tenstorrent.runner import Runner
 from vllm_tenstorrent.testing import FakeModel
@@ -250,6 +250,31 @@ def test_the_host_verifies_only_the_drafts_that_have_logits() -> None:
     sample_speculative(runner)
     runner.execute(decode(8, (19, 20)))
     assert sample_speculative(runner) == [[19]]
+
+
+def test_prefix_hits_end_where_the_model_can_continue() -> None:
+    class Model:
+        def reusable_prefix(self, tokens: list[int], limit: int) -> int:
+            assert tokens == [1, 2, 3]
+            return min(limit, 128)
+
+    def lookup(request: object, bound: int | None = None) -> tuple[str, int, int]:
+        del request
+        # the cache has no hit of 128 tokens, only a shorter one
+        length = 320 if bound is None else 64
+        asked.append(bound)
+        return "blocks", length, 0
+
+    asked: list[int | None] = []
+    request = SimpleNamespace(all_token_ids=[1, 2, 3])
+    look = scheduler.bounded(lookup)  # pyrefly: ignore[bad-argument-type]
+    assert look(request)[1] == 320
+    scheduler.bind(Model())
+    try:
+        assert look(request)[1] == 64
+    finally:
+        scheduler.bind(None)
+    assert asked == [None, None, 128]
 
 
 def test_async_steps_verify_the_models_own_drafts() -> None:
