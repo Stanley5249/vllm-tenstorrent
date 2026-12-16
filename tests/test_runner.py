@@ -227,6 +227,31 @@ def test_a_speculative_model_samples_rows_within_its_top_k() -> None:
     assert seen == [(False, 20)]
 
 
+def test_the_host_verifies_only_the_drafts_that_have_logits() -> None:
+    cfg = config(drafts=2)
+
+    class SpecModel(FakeModel):
+        def execute_speculative(
+            self, batch: Batch, drafts: list[list[int]]
+        ) -> SpecStepOutput:
+            del batch
+            logits = torch.zeros(1, self.vocab)
+            logits[0, 19 if drafts[0] else 18] = 9
+            return SpecStepOutput([[]], [[]], [0], [logits])
+
+        def finish_speculative(
+            self, rows: list[int], tokens: list[list[int]]
+        ) -> list[list[int]]:
+            del rows, tokens
+            return [[19, 20]]
+
+    runner = Runner(cfg, SpecModel(cfg))
+    runner.execute(prefill(SamplingParams(temperature=0, logprobs=1, max_tokens=8)))
+    sample_speculative(runner)
+    runner.execute(decode(8, (19, 20)))
+    assert sample_speculative(runner) == [[19]]
+
+
 def test_async_steps_verify_the_models_own_drafts() -> None:
     cfg = config(drafts=2)
     seen: list[tuple[int, list[int]]] = []

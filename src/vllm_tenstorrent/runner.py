@@ -272,7 +272,8 @@ class Runner:
             )
         _check_logit_rows(batch, result.logit_rows)
         for i, logits in zip(result.logit_rows, result.logits, strict=True):
-            if logits.shape != (len(drafts[i]) + 1, self.vocab):
+            rows, vocab = logits.shape
+            if not 0 < rows <= len(drafts[i]) + 1 or vocab != self.vocab:
                 raise RuntimeError("the model's logits do not match its logit rows")
         return _SpecStep(req_ids, reqs, batch, result, drafts, stopped)
 
@@ -421,7 +422,7 @@ class Runner:
             mask = masks.get(step.req_ids[i])
             tokens[i], row_logprobs = sampler.verify(
                 logits,
-                step.drafts[i],
+                step.drafts[i][: len(logits) - 1],
                 req.sampling,
                 req.tokens[: req.num_tokens],
                 [None] * stride if mask is None else list(mask),

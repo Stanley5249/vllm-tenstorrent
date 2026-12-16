@@ -129,8 +129,9 @@ class SpecStepOutput:
     `sampled_tokens` and its next drafts in `draft_tokens`; it commits only the
     accepted prefix before drafting. A row in `logit_rows`, which includes every
     `host_logits` row, instead has empty lists and the target's logits of its
-    verified positions in `logits`: float32 [drafts + 1, vocab] per logit row, in
-    `logit_rows` order. The runner samples them and passes the tokens to
+    verified positions in `logits`: float32 [n, vocab] per logit row, in
+    `logit_rows` order. The first n - 1 drafts were verified, which may be fewer than
+    the batch holds. The runner samples them and passes the tokens to
     `finish_speculative`. Unsampled rows have empty lists.
     """
 

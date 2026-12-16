@@ -167,5 +167,6 @@ def _check_speculative(config: VllmConfig) -> None:
     spec = config.speculative_config
     if spec is None:
         return
-    if spec.method not in ("mtp", "qwen4_exp_mtp"):
-        raise ValueError("only MTP speculative decoding is supported")
+    # The model drafts by itself, from weights that come with the target.
+    if spec.method not in ("mtp", "qwen4_exp_mtp", "dspark"):
+        raise ValueError("only MTP and DSpark speculative decoding are supported")
