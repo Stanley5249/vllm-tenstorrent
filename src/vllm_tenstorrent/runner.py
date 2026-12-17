@@ -274,7 +274,10 @@ class Runner:
         for i, logits in zip(result.logit_rows, result.logits, strict=True):
             rows, vocab = logits.shape
             if not 0 < rows <= len(drafts[i]) + 1 or vocab != self.vocab:
-                raise RuntimeError("the model's logits do not match its logit rows")
+                raise RuntimeError(
+                    f"got {rows} x {vocab} logits for up to {len(drafts[i]) + 1} tokens "
+                    f"of a vocabulary of {self.vocab}"
+                )
         return _SpecStep(req_ids, reqs, batch, result, drafts, stopped)
 
     def _speculative(self) -> SpeculativeModel:
