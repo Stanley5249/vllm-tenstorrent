@@ -275,8 +275,8 @@ class Runner:
             rows, vocab = logits.shape
             if not 0 < rows <= len(drafts[i]) + 1 or vocab != self.vocab:
                 raise RuntimeError(
-                    f"got {rows} x {vocab} logits for up to {len(drafts[i]) + 1} tokens "
-                    f"of a vocabulary of {self.vocab}"
+                    f"got {rows} x {vocab} logits for up to {len(drafts[i]) + 1} "
+                    f"tokens of a vocabulary of {self.vocab}"
                 )
         return _SpecStep(req_ids, reqs, batch, result, drafts, stopped)
 
