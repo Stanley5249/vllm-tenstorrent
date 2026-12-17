@@ -1,13 +1,17 @@
+import gc
 import multiprocessing as mp
 import os
 import signal
 import time
+import weakref
+from collections.abc import Sequence
 from multiprocessing.synchronize import Event
 from unittest.mock import Mock
 
 import pytest
 
-from vllm_tenstorrent.worker import STACK_SIGNAL, install_stack_dumps
+from vllm_tenstorrent import scheduler
+from vllm_tenstorrent.worker import STACK_SIGNAL, TTWorker, install_stack_dumps
 
 
 def spin_in_a_step(ready: Event) -> None:
@@ -50,3 +54,20 @@ def test_stack_dumps_leave_an_existing_handler_alone(
     monkeypatch.setattr(signal, "getsignal", Mock(return_value=signal.SIG_IGN))
     monkeypatch.setattr("faulthandler.register", unexpected)
     install_stack_dumps()
+
+
+def test_shutdown_frees_the_model() -> None:
+    """The model holds device buffers, and the process may go on without it."""
+
+    class Model:
+        def reusable_prefix(self, tokens: Sequence[int], limit: int) -> int:
+            del tokens
+            return limit
+
+    model = Model()
+    scheduler.bind(model)
+    TTWorker.shutdown(Mock())
+    gone = weakref.ref(model)
+    del model
+    gc.collect()
+    assert gone() is None

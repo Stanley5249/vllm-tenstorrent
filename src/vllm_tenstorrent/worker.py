@@ -175,6 +175,7 @@ class TTWorker(WorkerBase):
 
     @override
     def shutdown(self) -> None:
+        scheduler.bind(None)  # it would keep the model and its buffers alive
         self.runner = None
         self.mesh = None
         self._cleanup.close()
