@@ -43,7 +43,7 @@ To move the pin, build the new revision with `VLLM_TARGET_DEVICE=empty VLLM_REQU
 
 ## Profiling
 
-Only the runner knows which requests a step ran, so it puts that on the same clock as the device's work. The worker enables [the events below](../src/vllm_tenstorrent/tracing.py) when it opens a mesh and `TT_METAL_FLIGHT_RECORDER` names a directory. They need a ttnn build with the [flight recorder](https://github.com/Stanley5249/tt-metal/blob/feat/flight-recorder-fork/fork/maintenance.md#flight-recorder). With any other build the calls return at once, and a host-only model never imports ttnn.
+Only the runner knows which requests a step ran, so it puts that on the same clock as the device's work. The worker enables [the events below](../src/vllm_tenstorrent/tracing.py) when it opens a mesh and `TT_METAL_FLIGHT_RECORDER` names a directory. They need a ttnn build with the [flight recorder](https://github.com/Stanley5249/tt-metal/blob/279216d20df6f2351db42e88bbfa90f43b41c933/fork/maintenance.md#flight-recorder). With any other build the calls return at once, and a host-only model never imports ttnn.
 
 A span has a start and an end, and an instant has only a start. Each event carries up to four numbers and a text.
 
