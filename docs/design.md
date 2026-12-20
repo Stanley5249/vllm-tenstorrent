@@ -43,7 +43,7 @@ To move the pin, build the new revision with `VLLM_TARGET_DEVICE=empty VLLM_REQU
 
 ## Profiling
 
-Only the runner knows which requests a step ran, so it puts that on the same clock as the device's work. The worker enables [the events below](../src/vllm_tenstorrent/tracing.py) when it opens a mesh and `TT_METAL_FLIGHT_RECORDER` names a directory. They need a ttnn build with the [flight recorder](https://github.com/Stanley5249/tt-metal/blob/279216d20df6f2351db42e88bbfa90f43b41c933/fork/maintenance.md#flight-recorder). With any other build the calls return at once, and a host-only model never imports ttnn.
+Only the runner knows which requests a step ran, so it puts that on the same clock as the device's work. The worker enables [the events below](../src/vllm_tenstorrent/tracing.py) when it opens a mesh and `TT_METAL_FLIGHT_RECORDER` names a directory. They need a ttnn build with the [flight recorder](https://github.com/Stanley5249/tt-metal/blob/v0.83.0-conda.4/fork/flight-recorder.md). Without recorder support the calls return at once, and a host-only model never imports ttnn.
 
 A span has a start and an end, and an instant has only a start. Each event carries up to four numbers and a text.
 
@@ -59,7 +59,7 @@ A span has a start and an end, and an instant has only a start. Each event carri
 | `request.scheduled` | instant | slot, prompt tokens, computed tokens, known tokens | request id |
 | `request.preempted`, `request.released` | instant |  | request id |
 
-Steps count from 0 and include only those that schedule tokens, as do the `Iteration(N)` lines of `--enable-logging-iteration-details`. `scheduler.schedule` records the step + 1, so 0 means that no step followed: the schedule was empty or failed, or the recording predates the number. Join it to the other events of the same process by step, not by order or time, because async scheduling overlaps steps. A speculative step whose requests had all stopped has `runner.execute` but no `model.execute`. A request is released when the runner frees its slot, one step after it finished. The request id contains the client's `X-Request-Id`, so a load generator can find its own requests.
+Steps count from 0 and include only those that schedule tokens, as do the `Iteration(N)` lines of `--enable-logging-iteration-details`. `scheduler.schedule` records the step + 1, so 0 means that no step followed: the schedule was empty or failed, or the recording predates the number. Join it to the other events of the same process by step, not by order or time, because async scheduling overlaps steps. A speculative step whose requests had all stopped has `runner.execute` but no `model.execute`. Step numbers start over for each engine. A process ID and step number identify one execution only when the process runs one engine for the recording. A request is released when the runner frees its slot, one step after it finished. The request id contains the client's `X-Request-Id`, so a load generator can find its own requests.
 
 vLLM's `/metrics` and OTLP export cover request latencies. Recording op times on the device added less than 1% to the time of three replayed loads of four coding agents on Gemma 4.
 
