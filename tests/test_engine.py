@@ -7,7 +7,10 @@ change a token.
 """
 
 import os
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, ClassVar
 
 import pytest
 import torch
@@ -15,9 +18,11 @@ from vllm import LLM, SamplingParams
 from vllm.sampling_params import StructuredOutputsParams
 from vllm.v1.core.sched.output import SchedulerOutput
 
-from vllm_tenstorrent.model import Batch, StepOutput
+from vllm_tenstorrent import tracing
+from vllm_tenstorrent.model import Batch, SpecStepOutput, StepOutput
 from vllm_tenstorrent.platform import TTPlatform
 from vllm_tenstorrent.runner import Runner
+from vllm_tenstorrent.scheduler import AsyncGridScheduler, GridScheduler
 from vllm_tenstorrent.testing import FakeModel, device_sample, reference_logits
 
 os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
@@ -291,6 +296,163 @@ def test_preemption_resumes_with_the_same_tokens(
     preempted.clear()
     assert generate(small, batch, params) == expected
     assert preempted
+
+
+class SpecModel(FakeModel):
+    """Greedy FakeModel whose second draft of each step is wrong."""
+
+    max_drafts: ClassVar[int] = 2
+
+    def execute_speculative(
+        self, batch: Batch, drafts: list[list[int]]
+    ) -> SpecStepOutput:
+        sampled: list[list[int]] = []
+        proposed: list[list[int]] = []
+        for tokens, draft, last in zip(batch.tokens, drafts, batch.sample, strict=True):
+            made: list[int] = []
+            if last:
+                seq = tokens[: len(tokens) - len(draft)].tolist()
+                for guess in [*draft, None]:
+                    made.append(int(reference_logits(seq, self.vocab).argmax()))
+                    seq.append(made[-1])
+                    if guess != made[-1]:
+                        break
+                right = int(reference_logits(seq, self.vocab).argmax())
+                wrong = int(reference_logits([*seq, right], self.vocab).argmin())
+                proposed.append([right, wrong])
+            else:
+                proposed.append([])
+            sampled.append(made)
+        return SpecStepOutput(sampled, proposed)
+
+    def finish_speculative(
+        self, rows: list[int], tokens: list[list[int]]
+    ) -> list[list[int]]:
+        raise NotImplementedError
+
+
+@dataclass
+class Steps:
+    """The steps that the events name, for each output the scheduler made."""
+
+    events: list[tuple[str, list[int]]] = field(default_factory=list)
+    outputs: list[SchedulerOutput] = field(default_factory=list)
+    scheduled: list[int] = field(default_factory=list)  # the fourth number
+    ran: dict[int, list[tuple[str, int]]] = field(default_factory=dict)  # by id
+
+    def now_ns(self) -> int:
+        return 0
+
+    def span(self, name: str, _start: int, _end: int, args: list[int], _: str) -> None:
+        self.events.append((name, args))
+
+    def instant(self, name: str, args: list[int], _: str) -> None:
+        self.events.append((name, args))
+
+    def check(self) -> None:
+        """Every schedule names the step its own output ran as, or none."""
+        assert len(self.ran) == len(self.outputs) > 0
+        for out, number in zip(self.outputs, self.scheduled, strict=True):
+            ran = self.ran[id(out)]
+            if out.total_num_scheduled_tokens == 0:
+                assert (number, ran) == (0, [])
+                continue
+            assert number > 0
+            assert ran[-1] == ("runner.execute", number - 1)
+            assert ran[:-1] in ([], [("model.execute", number - 1)])
+        numbers = [n for n in self.scheduled if n]
+        assert len(set(numbers)) == len(numbers)
+
+    def skipped(self) -> int:
+        """The steps that ran no model."""
+        return sum(len(ran) == 1 for ran in self.ran.values())
+
+
+@pytest.fixture
+def steps(monkeypatch: pytest.MonkeyPatch) -> Steps:
+    """Pair each schedule with its run by the output object, not by order."""
+    seen = Steps()
+    monkeypatch.setattr(tracing, "_recorder", seen)
+    execute = Runner.execute
+
+    def run(self: Runner, out: SchedulerOutput) -> object:
+        first = len(seen.events)
+        result = execute(self, out)
+        assert id(out) not in seen.ran
+        seen.ran[id(out)] = [
+            (name, args[0])
+            for name, args in seen.events[first:]
+            if name in {"model.execute", "runner.execute"}
+        ]
+        return result
+
+    def spy(schedule: Callable[..., SchedulerOutput]) -> Callable[..., SchedulerOutput]:
+        def wrapped(self: Any, *args: Any) -> SchedulerOutput:
+            out = schedule(self, *args)
+            name, numbers = seen.events[-1]
+            assert name == "scheduler.schedule"
+            seen.outputs.append(out)  # keeps its id from being reused
+            seen.scheduled.append(numbers[3])
+            return out
+
+        return wrapped
+
+    monkeypatch.setattr(Runner, "execute", run)
+    for cls in (GridScheduler, AsyncGridScheduler):
+        monkeypatch.setattr(cls, "schedule", spy(cls.schedule))
+    return seen
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_schedules_name_their_steps_past_empty_ones(
+    steps: Steps, monkeypatch: pytest.MonkeyPatch, async_scheduling: bool
+) -> None:
+    monkeypatch.setattr(TTPlatform, "validate_request", classmethod(lambda *_: None))
+    llm = make_llm(async_scheduling=async_scheduling)
+    refused = SamplingParams(max_tokens=4, prompt_logprobs=1)
+    for _ in range(2):
+        # The scheduler never runs a refused request, so its schedule is empty.
+        generate(llm, prompts(1, 20), refused)
+        batch = prompts(6, 150)
+        assert generate(llm, batch, GREEDY) == [greedy_reference(p, 12) for p in batch]
+    steps.check()
+    first, last = steps.scheduled.index(0), len(steps.scheduled)
+    assert any(steps.scheduled[first:last])  # steps follow an empty schedule
+    assert steps.skipped() == 0
+
+
+def test_schedules_name_their_steps_across_preemption(steps: Steps) -> None:
+    llm = make_llm(fake={"fake_kv_bytes": 8 * 2 * 16 * 64 * 2 * 2}, max_model_len=96)
+    params = SamplingParams(max_tokens=40, temperature=0, ignore_eos=True)
+    generate(llm, prompts(4, 40), params)
+    assert any(out.preempted_req_ids for out in steps.outputs)
+    steps.check()
+    assert steps.skipped() == 0
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_schedules_name_their_steps_with_drafts(
+    steps: Steps, async_scheduling: bool
+) -> None:
+    llm = make_llm(
+        fake={"model": f"{__name__}:SpecModel"},
+        speculative_config={"method": "mtp", "num_speculative_tokens": 2},
+        async_scheduling=async_scheduling,
+    )
+    batch = prompts(3, 100)
+    assert generate(llm, batch, GREEDY) == [greedy_reference(p, 12) for p in batch]
+    expected = greedy_reference(batch[0], 12)
+    stop = SamplingParams(
+        max_tokens=50, temperature=0, ignore_eos=True, stop_token_ids=[expected[6]]
+    )
+    assert generate(llm, batch[:1], stop) == [expected[:7]]
+    assert generate(llm, batch[1:], GREEDY) == [
+        greedy_reference(p, 12) for p in batch[1:]
+    ]
+    assert any(out.scheduled_spec_decode_tokens for out in steps.outputs)
+    steps.check()
+    # Async scheduling had sent one more step of the request that stopped.
+    assert (steps.skipped() > 0) == async_scheduling
 
 
 def test_engine_core_gets_time_to_close_the_mesh(llm: LLM) -> None:

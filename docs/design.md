@@ -50,7 +50,7 @@ A span has a start and an end, and an instant has only a start. Each event carri
 | Event | Kind | Numbers | Text |
 | --- | --- | --- | --- |
 | `worker.load_model`, `worker.warmup` | span |  |  |
-| `scheduler.schedule` | span | running, waiting, KV cache use in parts per million |  |
+| `scheduler.schedule` | span | running, waiting, KV cache use in parts per million, step + 1 |  |
 | `scheduler.update` | span |  |  |
 | `runner.execute`, `runner.sample` | span | step |  |
 | `model.execute` | span | step, decode rows, prefill rows, prefill tokens | `slot:start-end` for each row, with a `d` after a decode row |
@@ -59,7 +59,7 @@ A span has a start and an end, and an instant has only a start. Each event carri
 | `request.scheduled` | instant | slot, prompt tokens, computed tokens, known tokens | request id |
 | `request.preempted`, `request.released` | instant |  | request id |
 
-Steps count from 0 and include only those that schedule tokens, as do the `Iteration(N)` lines of `--enable-logging-iteration-details`. A request is released when the runner frees its slot, one step after it finished. The request id contains the client's `X-Request-Id`, so a load generator can find its own requests.
+Steps count from 0 and include only those that schedule tokens, as do the `Iteration(N)` lines of `--enable-logging-iteration-details`. `scheduler.schedule` records the step + 1, so 0 means that no step followed: the schedule was empty or failed, or the recording predates the number. Join it to the other events of the same process by step, not by order or time, because async scheduling overlaps steps. A speculative step whose requests had all stopped has `runner.execute` but no `model.execute`. A request is released when the runner frees its slot, one step after it finished. The request id contains the client's `X-Request-Id`, so a load generator can find its own requests.
 
 vLLM's `/metrics` and OTLP export cover request latencies. Recording op times on the device added less than 1% to the time of three replayed loads of four coding agents on Gemma 4.
 

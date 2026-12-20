@@ -102,6 +102,8 @@ class _GridSplit(Scheduler):
         manager = self.kv_cache_manager
         lookup = bounded(manager.get_computed_blocks)
         manager.get_computed_blocks = lookup  # pyrefly: ignore[method-assign]
+        # The steps that scheduled tokens so far, as `Runner.step_index` counts.
+        self.token_steps = 0
 
     @override
     def _mamba_block_aligned_split(
@@ -124,13 +126,20 @@ class _GridSplit(Scheduler):
 
     @override
     def schedule(self, *args: Any, **kwargs: Any) -> "SchedulerOutput":
-        with tracing.span("scheduler.schedule", self._load):
-            return super().schedule(*args, **kwargs)
+        step = 0  # stays 0 when no step follows
+        with tracing.span("scheduler.schedule", lambda: self._load(step)):
+            out = super().schedule(*args, **kwargs)
+            # EngineCore hands each output to the runner before it schedules
+            # again, and the runner numbers the same outputs.
+            if out.total_num_scheduled_tokens > 0:
+                self.token_steps += 1
+                step = self.token_steps
+        return out
 
-    def _load(self) -> tuple[tuple[int, ...], str]:
-        """Running and waiting requests, and the KV cache use in parts per million."""
+    def _load(self, step: int) -> tuple[tuple[int, ...], str]:
+        """Running and waiting requests, KV cache use in ppm, and the step + 1."""
         usage = self.kv_cache_manager.usage
-        return (len(self.running), len(self.waiting), int(usage * 1e6)), ""
+        return (len(self.running), len(self.waiting), int(usage * 1e6), step), ""
 
     @override
     def update_from_output(self, *args: Any, **kwargs: Any) -> Any:
