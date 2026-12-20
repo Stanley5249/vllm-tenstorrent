@@ -46,9 +46,9 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/linux-64/zstd-1.5.7-hb78ec9c_7.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.11.20-hbd8a1cb_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
-      - conda: https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.3/tt-metal-0.83.0%2Bconda.3-0.conda
+      - conda: https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.4/tt-metal-0.83.0%2Bconda.4-0.conda
       - pypi: ./
-      - pypi: direct+https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.3/ttnn-0.83.0%2Bconda.3-cp312-cp312-linux_x86_64.whl
+      - pypi: direct+https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.4/ttnn-0.83.0%2Bconda.4-cp312-cp312-linux_x86_64.whl
       - pypi: direct+https://github.com/Stanley5249/vllm-tenstorrent/releases/download/vllm-build-d865a269/vllm-0.35.0rc1.dev271%2Bgd865a269a.empty-cp312-cp312-linux_x86_64.whl
       - pypi: https://download-r2.pytorch.org/whl/cpu/torch-2.14.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: https://download-r2.pytorch.org/whl/cpu/torchvision-0.29.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl
@@ -681,12 +681,12 @@ packages:
   run_exports: {}
   size: 119208
   timestamp: 1792758382821
-- conda: https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.3/tt-metal-0.83.0%2Bconda.3-0.conda
+- conda: https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.4/tt-metal-0.83.0%2Bconda.4-0.conda
   name: tt-metal
-  version: 0.83.0+conda.3
+  version: 0.83.0+conda.4
   build: '0'
   subdir: noarch
-  sha256: a4095b0aae8503dda34b801e8828b35261804638ff6c2e4014fa84cf6e81b7b1
+  sha256: e18299ef7af172f54e53a6318401d59b64bfa74d097649613553170f083b543d
   depends:
   - __glibc >=2.34
   - libgcc >=13
@@ -696,9 +696,9 @@ packages:
   - mpc
   - zstd
   channel: null
-  file_name: tt-metal-0.83.0+conda.3-0.conda
+  file_name: tt-metal-0.83.0+conda.4-0.conda
   license: Apache-2.0
-  timestamp: 1797776930549
+  timestamp: 1797793676019
 - pypi: ./
   name: vllm-tenstorrent
   requires_dist:
@@ -709,9 +709,9 @@ packages:
   - vllm
   - xgrammar>=0.2.9,<0.3
   requires_python: '>=3.12,<3.13'
-- pypi: direct+https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.3/ttnn-0.83.0%2Bconda.3-cp312-cp312-linux_x86_64.whl
+- pypi: direct+https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.4/ttnn-0.83.0%2Bconda.4-cp312-cp312-linux_x86_64.whl
   name: ttnn
-  version: 0.83.0+conda.3
+  version: 0.83.0+conda.4
   requires_dist:
   - numpy>=1.24.4,<2
   - loguru>=0.6.0
