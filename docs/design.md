@@ -43,21 +43,9 @@ To move the pin, build the new revision with `VLLM_TARGET_DEVICE=empty VLLM_REQU
 
 ## Profiling
 
-Only the runner knows which requests a step ran, so it puts that on the same clock as the device's work. The worker enables [the events below](../src/vllm_tenstorrent/tracing.py) when it opens a mesh and `TT_METAL_FLIGHT_RECORDER` names a directory. They need a ttnn build with the [flight recorder](https://github.com/Stanley5249/tt-metal/blob/v0.83.0-conda.4/fork/flight-recorder.md). Without recorder support the calls return at once, and a host-only model never imports ttnn.
+Only the runner knows which requests a step ran, so it puts that on the same clock as the device's work. The worker enables [tracing](../src/vllm_tenstorrent/tracing.py) when it opens a mesh and `TT_METAL_FLIGHT_RECORDER` names a directory. Tracing needs a TTNN build with the [flight recorder](https://github.com/Stanley5249/tt-metal/blob/v0.83.0-conda.4/fork/flight-recorder.md). Without recorder support the calls return at once, and a host-only model never imports ttnn.
 
-A span has a start and an end, and an instant has only a start. Each event carries up to four numbers and a text.
-
-| Event | Kind | Numbers | Text |
-| --- | --- | --- | --- |
-| `worker.load_model`, `worker.warmup` | span |  |  |
-| `scheduler.schedule` | span | running, waiting, KV cache use in parts per million, step + 1 |  |
-| `scheduler.update` | span |  |  |
-| `runner.execute`, `runner.sample` | span | step |  |
-| `model.execute` | span | step, decode rows, prefill rows, prefill tokens | `slot:start-end` for each row, with a `d` after a decode row |
-| `runner.read_tokens` | span | step, whose device tokens it waits for |  |
-| `request.arrived` | instant | prompt tokens | request id |
-| `request.scheduled` | instant | slot, prompt tokens, computed tokens, known tokens | request id |
-| `request.preempted`, `request.released` | instant |  | request id |
+For the event names, field order and units that a recording needs, see the [serving event schema](https://github.com/Stanley5249/tt-warm/blob/main/docs/usage.md#host-events). The runner reports which slots ran in each step, how many tokens each row processed and when it waited for device tokens.
 
 Steps count from 0 and include only those that schedule tokens, as do the `Iteration(N)` lines of `--enable-logging-iteration-details`. `scheduler.schedule` records the step + 1, so 0 means that no step followed: the schedule was empty or failed, or the recording predates the number. Join it to the other events of the same process by step, not by order or time, because async scheduling overlaps steps. A speculative step whose requests had all stopped has `runner.execute` but no `model.execute`. Step numbers start over for each engine. A process ID and step number identify one execution only when the process runs one engine for the recording. A request is released when the runner frees its slot, one step after it finished. The request id contains the client's `X-Request-Id`, so a load generator can find its own requests.
 
