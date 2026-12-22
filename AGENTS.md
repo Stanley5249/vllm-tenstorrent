@@ -25,4 +25,4 @@ Prefer vLLM's and xgrammar's helpers over local copies, such as `xgrammar.apply_
 ## Documentation
 
 - Keep raw benchmark runs under `artifacts/`. Record the revision, command, conditions and comparison in [performance results](docs/performance.md). Keep model-specific evidence in the model package.
-- Follow the [evidence and cleanup rules](https://github.com/Stanley5249/tt-skills/blob/main/skills/tenstorrent/references/profiling.md#keep-evidence-for-a-decision). Verify that a clean checkout suffices to review the result. You may remove obsolete outputs from earlier runs under those rules.
+- Cite only files that a clean checkout contains. Ask before you delete an output that is costly or hard to reproduce.
