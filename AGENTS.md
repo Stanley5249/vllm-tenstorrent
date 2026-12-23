@@ -24,5 +24,4 @@ Prefer vLLM's and xgrammar's helpers over local copies, such as `xgrammar.apply_
 
 ## Documentation
 
-- Keep raw benchmark runs under `artifacts/`. Record the revision, command, conditions and comparison in [performance results](docs/performance.md). Keep model-specific evidence in the model package.
-- Cite only files that a clean checkout contains.
+Record backend measurements in [performance results](docs/performance.md) with the revision, command and conditions. Model-specific evidence belongs in the model package.
