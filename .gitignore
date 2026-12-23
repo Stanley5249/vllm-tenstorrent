@@ -2,6 +2,3 @@
 .env
 .pixi/
 __pycache__/
-
-# Outputs may be directories or symlinks.
-artifacts

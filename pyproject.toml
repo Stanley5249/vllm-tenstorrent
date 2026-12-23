@@ -42,7 +42,7 @@ tt-metal = { url = "https://github.com/Stanley5249/tt-metal/releases/download/v0
 
 [tool.pixi.activation.env]
 LD_LIBRARY_PATH = "$CONDA_PREFIX/lib"
-TT_METAL_LOGS_PATH = "${TT_METAL_LOGS_PATH:-$PIXI_PROJECT_ROOT/artifacts/logs}"
+TT_METAL_LOGS_PATH = "${TT_METAL_LOGS_PATH:-/tmp/vllm-tenstorrent/logs}"
 TT_METAL_RUNTIME_ROOT = "$CONDA_PREFIX/lib/python3.12/site-packages/ttnn/"
 TT_METAL_HOME = "$CONDA_PREFIX/lib/python3.12/site-packages/ttnn"
 
