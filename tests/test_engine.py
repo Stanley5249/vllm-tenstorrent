@@ -30,9 +30,7 @@ os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 HUB = Path.home() / ".cache/huggingface/hub"
 # Any cached checkpoint with a tokenizer works; FakeModel reads no weights.
 CHECKPOINT = next(
-    iter(
-        HUB.glob("models--google--gemma-4-26B-A4B-it-qat-q4_0-unquantized/snapshots/*")
-    ),
+    iter(HUB.glob("models--google--gemma-4-26B-A4B-it*/snapshots/*")),
     None,
 )
 pytestmark = pytest.mark.skipif(CHECKPOINT is None, reason="no Gemma 4 tokenizer")

@@ -71,7 +71,7 @@ project-includes = ["src", "tests"]
 replace-imports-with-any = ["ttnn", "ttnn.*"]
 
 [tool.pytest.ini_options]
-addopts = "-m 'not device'"
+addopts = "-rs -m 'not device'" # -rs: a run says which tests it skipped, and why
 markers = ["device: needs a Tenstorrent device (run with `pytest -m device`)"]
 testpaths = ["tests"]
 
