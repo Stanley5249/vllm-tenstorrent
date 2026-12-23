@@ -4,7 +4,7 @@ Use the [`tenstorrent` skill](https://github.com/Stanley5249/tt-skills/blob/main
 
 ## Checks
 
-- `just ci` runs the format checks, ruff, pyrefly and the host tests in about 30 s. The tests need a cached Gemma 4 tokenizer but no device.
+- `just ci` runs the format checks, ruff, pyrefly and the host tests in about a minute, without a device. Without a cached Gemma 4 tokenizer, `test_engine.py` is skipped and vLLM's engine is untested, so check that the run reports no skipped tests.
 - To check a change on the device before tt-models pins it, run tt-models' `scripts/suite.py` with `PYTHONPATH=<this checkout>/src`, so the server imports this checkout instead of the pinned copy. A change to the dependencies or entry points needs a real install instead.
 
 ## Configuration
@@ -25,4 +25,4 @@ Prefer vLLM's and xgrammar's helpers over local copies, such as `xgrammar.apply_
 ## Documentation
 
 - Keep raw benchmark runs under `artifacts/`. Record the revision, command, conditions and comparison in [performance results](docs/performance.md). Keep model-specific evidence in the model package.
-- Cite only files that a clean checkout contains. Ask before you delete an output that is costly or hard to reproduce.
+- Cite only files that a clean checkout contains.
