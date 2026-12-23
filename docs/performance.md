@@ -23,6 +23,25 @@ The sampled row is from tt-models 830d604. The first run of that point had a bro
 
 The first version used vLLM's scheduler unchanged and had 3 to 8% worse TTFT at most points and 26% worse at 16 users with 1024-token prompts. A profile with `GEMMA4_TIMING=1` is consistent with this cause: vLLM's adaptive long-prefill threshold raised the per-step prefill to the whole 1040-token budget and cut chunks anywhere, so the profiled steps took two Gemma 4 prefill passes, and chunks that started off the 128-token KV grid recomputed back to it. The old plugin's own scheduler ended chunks on 128-token boundaries. The fix changed two things at once: `scheduler.py` aligns chunk ends to the grid, and the budget dropped to 1024 tokens ([design](design.md#decisions)). The budget counts unpadded tokens, so a step of many short prompts can still pad past one pass.
 
+## First tokens and prefills
+
+On 2026-12-24 we compared `AsyncGridScheduler` with and without the [rule that returns finished tokens before a prefill](design.md#decisions). Both settings ran in turn in one Gemma 4 server on an N300d with the Python frontend, and the client measured the times.
+
+| Load                                    | Metric                   | Without |    With |
+| --------------------------------------- | ------------------------ | ------: | ------: |
+| 4 chats and 6 arriving prompts, 8 pairs | mean TTFT                |  274 ms |  231 ms |
+|                                         | p95 TTFT                 |  892 ms |  600 ms |
+|                                         | output tokens per second |   235.0 |   232.8 |
+| 4 Pi agents with 4 turns, 6 pairs       | mean TTFT                |  395 ms |  330 ms |
+|                                         | mean time of a request   | 2375 ms | 2383 ms |
+|                                         | output tokens per second |   148.1 |   147.2 |
+
+Mean TTFT fell in all 8 pairs of the first load, by 35 to 48 ms. With the agents it fell by 65 ms on average, with a standard deviation of 19 ms between pairs.
+
+The rule does not shorten the pauses in a running reply. A token arrives earlier, but the next one still waits for the prefill step. A recording shows the same: the time that tokens wait to be read fell from 5.3 s to 0.5 s, and the time in steps with a prefill chunk grew by about as much.
+
+Six of 30 greedy replies differ between the two settings, against one or two of 30 between repeats of one setting. The rule changes which rows share a step, which can change the last bits of Gemma 4's logits. We did not trace a differing token to its step. The host tests, where the result does not depend on the batch, give the same tokens.
+
 ## Known differences
 
 - The KV pool is 3084 blocks against 3101, 0.5% fewer tokens. vLLM now plans the shared buffers, which is the likely cause; it was not investigated.

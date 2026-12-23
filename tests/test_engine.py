@@ -111,6 +111,29 @@ def test_prefill_chunks_start_on_the_block_grid(
     assert all(s % 16 == 0 for s in starts)
 
 
+def test_tokens_are_read_before_a_prefill(
+    llm: LLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unread: dict[bool, list[int]] = {True: [], False: []}  # by step with a prefill
+    execute = FakeModel.execute
+
+    def spy(self: FakeModel, batch: Batch) -> StepOutput:
+        prefills = bool((batch.ends - batch.starts > 1).any())
+        unread[prefills].append(sum(p is not None for p in batch.pending))
+        return execute(self, batch)
+
+    monkeypatch.setattr(FakeModel, "execute", spy)
+    # Six requests for four rows, so prefills start beside running decodes.
+    batch = prompts(6, 150)
+    params = [
+        SamplingParams(max_tokens=n, temperature=0, ignore_eos=True)
+        for n in (6, 9, 12, 15, 12, 12)
+    ]
+    llm.generate([{"prompt_token_ids": p} for p in batch], params, use_tqdm=False)
+    assert not any(unread[True])
+    assert any(unread[False])  # decodes still overlap the host
+
+
 @pytest.mark.parametrize(
     ("flag", "kwargs"),
     [

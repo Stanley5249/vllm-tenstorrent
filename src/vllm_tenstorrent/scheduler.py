@@ -16,6 +16,12 @@ A model may hold state that no KV block holds, such as that of a recurrent layer
 Then it can only continue some prefixes, and the subclass shortens a prefix cache
 hit to one of these (`PrefixBound`).
 
+With async scheduling, EngineCore submits the next step before it returns the
+tokens of the last one. That keeps the device busy when a submission is fast. A
+prefill is not: the host sends its ops one by one, which takes up to 0.4 s with
+Gemma 4 on an N300d. `AsyncGridScheduler` therefore lets EngineCore return
+finished tokens before it submits a prefill.
+
 The subclass also rejects requests the runner cannot serve. The Python
 frontend does that through `TTPlatform.validate_request`, but the Rust frontend
 sends requests straight to the engine.
@@ -104,6 +110,8 @@ class _GridSplit(Scheduler):
         manager.get_computed_blocks = lookup  # pyrefly: ignore[method-assign]
         # The steps that scheduled tokens so far, as `Runner.step_index` counts.
         self.token_steps = 0
+        # The waiting requests that found no room so far.
+        self.refused = 0
 
     @override
     def _mamba_block_aligned_split(
@@ -134,7 +142,22 @@ class _GridSplit(Scheduler):
             if out.total_num_scheduled_tokens > 0:
                 self.token_steps += 1
                 step = self.token_steps
+        self.refused = len(self.waiting)
         return out
+
+    def _prefills_next(self) -> bool:
+        """Whether the next step probably computes a part of a prompt.
+
+        A request that found no room, such as for lack of KV blocks, does not
+        count until another one finishes. Otherwise decoding would lose its
+        overlap with the host while a request waits.
+        """
+        if len(self.waiting) > self.refused:
+            return len(self.running) < self.max_num_running_reqs
+        return any(
+            r.num_computed_tokens < max(r.num_prompt_tokens, r.num_tokens - 1)
+            for r in self.running
+        )
 
     def _load(self, step: int) -> tuple[tuple[int, ...], str]:
         """Running and waiting requests, KV cache use in ppm, and the step + 1."""
@@ -143,8 +166,12 @@ class _GridSplit(Scheduler):
 
     @override
     def update_from_output(self, *args: Any, **kwargs: Any) -> Any:
+        running = len(self.running)
         with tracing.span("scheduler.update"):
-            return super().update_from_output(*args, **kwargs)
+            outputs = super().update_from_output(*args, **kwargs)
+        if len(self.running) < running:
+            self.refused = 0  # a finished request made room
+        return outputs
 
     @override
     def add_request(self, request: "Request") -> None:
@@ -177,3 +204,10 @@ class GridScheduler(_GridSplit):
 
 class AsyncGridScheduler(_GridSplit, AsyncScheduler):
     """The default: async scheduling with grid-aligned prefill chunks."""
+
+    @override
+    def should_schedule(self) -> bool:
+        if not super().should_schedule():
+            return False
+        unread = any(r.num_output_placeholders > 0 for r in self.running)
+        return not (unread and self._prefills_next())
